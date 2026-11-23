@@ -4,9 +4,8 @@ import { LocalPackage } from "./localPackage";
 import { NativeAppInfo } from "./nativeAppInfo";
 import { DownloadProgress, ILocalPackage, IRemotePackage, Package } from "./package";
 import { Sdk } from "./sdk";
-import { Directory, Filesystem } from "@capacitor/filesystem";
+import { Directory, Filesystem, ProgressStatus } from "@capacitor/filesystem";
 import { FileUtil } from "./fileUtil";
-import { CapacitorHttp as Http } from "@capacitor/core";
 
 /**
  * Defines a remote package, which represents an update package available for download.
@@ -37,6 +36,7 @@ export class RemotePackage extends Package implements IRemotePackage {
     const file = LocalPackage.DownloadDir + "/" + LocalPackage.PackageUpdateFileName;
     const fullPath = await FileUtil.getUri(Directory.Data, file);
 
+    let progressHandle: { remove: () => Promise<void> } | undefined;
     try {
       // create directory if not exists
       if (!(await FileUtil.directoryExists(Directory.Data, LocalPackage.DownloadDir))) {
@@ -47,25 +47,57 @@ export class RemotePackage extends Package implements IRemotePackage {
         });
       }
 
-      // delete file if it exists
-      if (await FileUtil.fileExists(Directory.Data, file)) {
-        await Filesystem.deleteFile({ directory: Directory.Data, path: file });
+      // 原生层流式下载到磁盘：整包不再一次性读进 JS 内存（旧实现用 blob 会把
+      // ~10MB 包全部载入 WebView 内存，低端机有 OOM 风险），同时绕开 CORS。
+      // progress 事件由原生按 chunk 上报（Android/iOS 100ms 节流）。
+      if (downloadProgress) {
+        progressHandle = await Filesystem.addListener("progress", (p: ProgressStatus) => {
+          if (p.url !== this.downloadUrl) return;
+          try {
+            downloadProgress({ totalBytes: p.contentLength, receivedBytes: p.bytes });
+          } catch (_) { /* consumer callback must not break the download */ }
+        });
       }
 
-      const downloadedFile = await Http.get({
-        url: this.downloadUrl,
-        method: "GET",
-        responseType: "blob"
-      });
-
-      await Filesystem.writeFile({
-        data: downloadedFile.data,
-        path: file,
-        directory: Directory.Data,
-      })
+      const MAX_ATTEMPTS = 3;
+      let lastError: any;
+      for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+        try {
+          // 每次重试前删除残留的半截文件，避免续写到损坏包
+          if (await FileUtil.fileExists(Directory.Data, file)) {
+            await Filesystem.deleteFile({ directory: Directory.Data, path: file });
+          }
+          await Filesystem.downloadFile({
+            url: this.downloadUrl,
+            path: file,
+            directory: Directory.Data,
+            recursive: true,
+            progress: !!downloadProgress,
+          });
+          lastError = undefined;
+          break;
+        } catch (e) {
+          lastError = e;
+          CodePushUtil.logMessage(
+            `Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)),
+          );
+          if (attempt < MAX_ATTEMPTS) {
+            await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+          }
+        }
+      }
+      if (lastError) {
+        throw lastError;
+      }
     } catch (e) {
-      CodePushUtil.throwError(new Error("An error occured while downloading the package. " + (e && e.message) ? e.message : ""));
+      // 修复旧代码的运算符优先级 bug：
+      //   "..." + (e && e.message) ? e.message : ""   -> 恒为 truthy，永远取前者
+      const message = (e && e.message) || String(e || "unknown error");
+      CodePushUtil.throwError(new Error("An error occured while downloading the package. " + message));
     } finally {
+      if (progressHandle) {
+        try { await progressHandle.remove(); } catch (_) { /* ignore */ }
+      }
       this.isDownloading = false;
     }
 
