@@ -38,7 +38,8 @@ export class HttpRequester implements Http.Requester {
 
         var methodName = this.getHttpMethodName(verb);
         if (methodName === null) {
-            return requestCallback(new Error("Method Not Allowed"), null);
+            requestCallback && requestCallback(new Error("Method Not Allowed"), null);
+            return;
         }
 
         const headers: { [key: string]: string } = {
@@ -52,18 +53,30 @@ export class HttpRequester implements Http.Requester {
         const options: HttpOptions = {
             method: methodName,
             url,
-            headers
+            headers,
+            // Without explicit timeouts a stalled connection never settles the
+            // promise below, which would leave the whole sync hanging forever.
+            connectTimeout: 15000,
+            readTimeout: 60000
         };
         if (methodName === "GET") {
             options.params = requestBody;
         } else {
             options.data = requestBody;
         }
-        NativeHttp.request(options).then((nativeRes: HttpResponse) => {
-            if (typeof nativeRes.data === "object") nativeRes.data = JSON.stringify(nativeRes.data);
-            var response: Http.Response = { statusCode: nativeRes.status, body: nativeRes.data };
-            requestCallback && requestCallback(null, response);
-        });
+        NativeHttp.request(options)
+            .then((nativeRes: HttpResponse) => {
+                if (typeof nativeRes.data === "object") nativeRes.data = JSON.stringify(nativeRes.data);
+                var response: Http.Response = { statusCode: nativeRes.status, body: nativeRes.data };
+                requestCallback && requestCallback(null, response);
+            })
+            .catch((err: any) => {
+                // Previously missing: a rejected request (offline, DNS failure,
+                // timeout) left requestCallback uncalled, so the caller's promise
+                // never settled and CodePush.SyncInProgress stayed true forever,
+                // silently disabling all later syncs until the app restarted.
+                requestCallback && requestCallback(err instanceof Error ? err : new Error(String(err)), null);
+            });
     }
 
     /**

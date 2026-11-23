@@ -306,6 +306,10 @@ class CodePush implements CodePushCapacitorPlugin {
           /* A sync is already in progress */
           CodePushUtil.logMessage("Sync already in progress.");
           resolve(SyncStatus.IN_PROGRESS);
+          /* Must return here: without it the code below would still run and
+           * start a second concurrent syncInternal() while this promise is
+           * already resolved, causing duplicated downloads/installs. */
+          return;
         }
 
         /* Create a callback that resets the SyncInProgress flag when the sync is complete
@@ -314,12 +318,12 @@ class CodePush implements CodePushCapacitorPlugin {
         */
         const syncCallbackAndUpdateSyncInProgress: Callback<SyncStatus> = (err: Error | null, result: SyncStatus | null): void => {
           if (err) {
-            syncOptions.onSyncError && syncOptions.onSyncError(err);
+            syncOptions?.onSyncError && syncOptions.onSyncError(err);
             CodePush.SyncInProgress = false;
             reject(err);
           } else {
             /* Call the user's callback */
-            syncOptions.onSyncStatusChanged && syncOptions.onSyncStatusChanged(result);
+            syncOptions?.onSyncStatusChanged && syncOptions.onSyncStatusChanged(result);
 
             /* Check if the sync operation is over */
             switch (result) {
