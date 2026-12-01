@@ -17,6 +17,14 @@ I simplified this documentation to provide a quick Getting Started. For any doub
 
 ## Install the plugin to your Capacitor project
 
+For GitHub installations, pin the dependency to a commit of
+`UTSOURCE/capacitor-codepush`. With npm 12, set `allow-git=root` in the
+consuming project's `.npmrc`. The repository includes the compiled JavaScript
+and type declarations, so the plugin installs with lifecycle scripts disabled.
+
+After changing the TypeScript sources, maintainers should run
+`npm run build:plugin` and commit the updated `dist/` files with the sources.
+
 #### Capacitor 8
 ```
 npm i cap-codepush@8

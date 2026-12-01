@@ -13,5 +13,4 @@ test-*
 
 .idea
 
-/dist
 package-lock.json
