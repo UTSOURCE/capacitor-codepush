@@ -18,22 +18,25 @@ NSString* const LastVersionPreferenceLabelOrAppVersionKey = @"LAST_VERSION_LABEL
             return;
         }
 
-        NSString* labelParameter = [CodePushReportingManager convertStringParameter:statusReport.label];
-        NSString* appVersionParameter = [CodePushReportingManager convertStringParameter:statusReport.appVersion];
-        NSString* deploymentKeyParameter = [CodePushReportingManager convertStringParameter:statusReport.deploymentKey];
         NSString* lastVersionLabelOrAppVersionParameter = statusReport.lastVersionLabelOrAppVersion;
         NSString* lastVersionDeploymentKeyParameter = statusReport.lastVersionDeploymentKey;
         if (!lastVersionLabelOrAppVersionParameter && !lastVersionDeploymentKeyParameter) {
             NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
             NSDictionary* lastVersion = [preferences objectForKey:LastVersionPreference];
             if (lastVersion) {
-                lastVersionLabelOrAppVersionParameter = [CodePushReportingManager convertStringParameter:[lastVersion objectForKey:LastVersionPreferenceLabelOrAppVersionKey]];
-                lastVersionDeploymentKeyParameter = [CodePushReportingManager convertStringParameter:[lastVersion objectForKey:LastVersionPreferenceDeploymentKeyKey]];
+                lastVersionLabelOrAppVersionParameter = lastVersion[LastVersionPreferenceLabelOrAppVersionKey];
+                lastVersionDeploymentKeyParameter = lastVersion[LastVersionPreferenceDeploymentKeyKey];
             }
         }
 
         /* JS function to call: window.codePush.reportStatus(status: number, label: String, appVersion: String, deploymentKey: String) */
-        NSString* script = [NSString stringWithFormat:@"document.addEventListener(\"deviceready\", function () { window.codePush.reportStatus(%i, %@, %@, %@, %@, %@); });", (int)statusReport.status, labelParameter, appVersionParameter, deploymentKeyParameter, lastVersionLabelOrAppVersionParameter, lastVersionDeploymentKeyParameter];
+        NSArray *arguments = @[@(statusReport.status), statusReport.label ?: NSNull.null,
+                               statusReport.appVersion ?: NSNull.null, statusReport.deploymentKey,
+                               lastVersionLabelOrAppVersionParameter ?: NSNull.null,
+                               lastVersionDeploymentKeyParameter ?: NSNull.null];
+        NSData *data = [NSJSONSerialization dataWithJSONObject:arguments options:0 error:NULL];
+        NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+        NSString *script = [NSString stringWithFormat:@"document.addEventListener(\"deviceready\", function () { window.codePush.reportStatus(...%@.map(value => value ?? undefined)); });", json];
         if ([webView respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
             // The WKWebView requires JS evaluation to occur on the main
             // thread starting with iOS11, so ensure that we dispatch to it before executing.
@@ -41,14 +44,6 @@ NSString* const LastVersionPreferenceLabelOrAppVersionKey = @"LAST_VERSION_LABEL
                 [webView performSelector:@selector(evaluateJavaScript:completionHandler:) withObject:script withObject: NULL];
             });
         }
-    }
-}
-
-+ (NSString*)convertStringParameter:(NSString*)input {
-    if (!input) {
-        return @"undefined";
-    } else {
-        return [NSString stringWithFormat:@"'%@'", input];
     }
 }
 

@@ -11,7 +11,7 @@ From the root of an existing Capacitor project, choose the command that matches 
 **Capacitor 9**
 
 ```sh
-npm install @utsource/capacitor-codepush@9.0.1 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
+npm install github:UTSOURCE/capacitor-codepush#9.0.2 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
 ```
 
 **Capacitor 8**
