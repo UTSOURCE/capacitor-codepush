@@ -1,0 +1,33 @@
+name: Build iOS plugin
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Install the packaged plugin in a Capacitor 9 app
+        run: |
+          mkdir "$RUNNER_TEMP/consumer"
+          archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/consumer")
+          cd "$RUNNER_TEMP/consumer"
+          npm init -y
+          npm install --ignore-scripts "./$archive" @capacitor/core@9 @capacitor/ios@9 @capacitor/cli@9 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
+          mkdir www
+          touch www/index.html
+          npx cap init CodePushSmoke com.example.codepushsmoke --web-dir www
+          npx cap add ios
+      - name: Build the iOS simulator app
+        run: |
+          cd "$RUNNER_TEMP/consumer/ios/App"
+          xcodebuild -quiet -project App.xcodeproj -scheme App -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build

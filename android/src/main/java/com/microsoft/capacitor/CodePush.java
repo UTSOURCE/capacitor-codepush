@@ -487,7 +487,7 @@ public class CodePush extends Plugin {
     }
 
     private void returnStringPreference(String preferenceName, PluginCall call) {
-        String result = (String) getConfigValue(preferenceName);
+        String result = getConfig().getString(preferenceName);
         if (result != null) {
             call.resolve(jsObjectValue(result));
         } else {

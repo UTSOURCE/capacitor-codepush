@@ -103,7 +103,7 @@ StatusReport *rollbackStatusReport = nil;
 }
 
 - (void)getPublicKey:(CAPPluginCall *)call {
-  NSString *publicKey = [self getConfigValue:PublicKeyPreference];
+  NSString *publicKey = [[self getConfig] getString:PublicKeyPreference :nil];
   if (!publicKey) {
     [call resolve:nil]; /* Returning @{@"value":nil} causes an uncaught
                            exception */
@@ -181,7 +181,7 @@ StatusReport *rollbackStatusReport = nil;
     // Report first run of a binary version app
     [CodePushPackageManager markBinaryFirstRunFlag];
     NSString *appVersion = [Utilities getApplicationVersion];
-    NSString *deploymentKey = [self getConfigValue:DeploymentKeyPreference];
+    NSString *deploymentKey = [[self getConfig] getString:DeploymentKeyPreference :nil];
     StatusReport *statusReport =
         [[StatusReport alloc] initWithStatus:STORE_VERSION
                                     andLabel:nil
@@ -364,7 +364,7 @@ StatusReport *rollbackStatusReport = nil;
 
 - (void)sendResultForPreference:(NSString *)preferenceName
                            call:(CAPPluginCall *)call {
-  NSString *preferenceValue = [self getConfigValue:preferenceName];
+  NSString *preferenceValue = [[self getConfig] getString:preferenceName :nil];
   // length of NIL is zero
   if ([preferenceValue length] > 0) {
     [call resolve:@{@"value" : preferenceValue}];
@@ -602,7 +602,7 @@ StatusReport *rollbackStatusReport = nil;
 }
 
 - (NSString *)getAppScheme {
-  NSString *scheme = [self getConfigValue:@"scheme"];
+  NSString *scheme = [[self getConfig] getString:@"scheme" :nil];
   return scheme;
 }
 
