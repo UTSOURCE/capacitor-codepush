@@ -1,196 +1,98 @@
-# Capacitor Plugin for CodePush
+# Capacitor CodePush 热更新插件
 
-This version is a fork of Mapiacompany's Capacitor Codepush, updated to work with the latest Capacitor. I use this daily in my company.
+简体中文 · [English](./README.en.md)
 
-## References
+`@utsource/capacitor-codepush` 让 Android 和 iOS 上的 Capacitor 应用从自建 CodePush 服务获取 HTML、CSS、JavaScript 和静态资源更新。修改原生插件、权限或原生配置后，需要重新构建并分发原生应用。
 
-#### Setup a Codepush Server
-- [https://github.com/lisong/code-push-server](https://github.com/lisong/code-push-server)
+## 安装
 
-#### Setup Codepush CLI
-- [https://github.com/shm-open/code-push-cli](https://github.com/shm-open/code-push-cli)
+在已有的 Capacitor 项目根目录中，按 `@capacitor/core` 主版本选择下面一条命令。Device、Dialog 和 Filesystem 是插件使用的原生依赖，需随宿主应用一起安装。
 
-#### Take a look at the original README for this project
-I simplified this documentation to provide a quick Getting Started. For any doubt or extended functionality, consult the original README:
-- [ORIGINAL_README.md](/ORIGINAL_README.md)
+**Capacitor 9**
 
-
-## Install the plugin to your Capacitor project
-
-Install the GitHub tag that matches your app's Capacitor major version.
-The default `main` branch targets Capacitor 9. With npm 12, set `allow-git=root` in the
-consuming project's `.npmrc`. The repository includes the compiled JavaScript
-and type declarations, so the plugin installs with lifecycle scripts disabled.
-
-After changing the TypeScript sources, maintainers should run
-`npm run build:plugin` and commit the updated `dist/` files with the sources.
-
-#### Capacitor 9
 ```sh
-npm install github:UTSOURCE/capacitor-codepush#9.0.0 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
-npx cap sync
+npm install @utsource/capacitor-codepush@9.0.0 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
 ```
 
-#### Capacitor 8
+**Capacitor 8**
+
 ```sh
-npm install github:UTSOURCE/capacitor-codepush#8.0.1 @capacitor/device@8 @capacitor/dialog@8 @capacitor/filesystem@8
-npx cap sync
+npm install @utsource/capacitor-codepush@8.0.1 @capacitor/device@8 @capacitor/dialog@8 @capacitor/filesystem@8
 ```
 
-### Previous versions
-#### Capacitor 7
-```
-npm i cap-codepush@7
-```
+从旧 Git 依赖迁移时，先运行 `npm uninstall cap-codepush`，再执行对应的安装命令，并把业务代码的导入路径改为 `@utsource/capacitor-codepush`。旧项目仍可使用原包：Capacitor 7 对应 `cap-codepush@7`，6 对应 `@3`，5 对应 `@2`，4 对应 `@1`。
 
-Old naming convention
+## 连接更新服务
 
-#### Capacitor 6
-```
-npm i cap-codepush@3
-```
-#### Capacitor 5
-```
-npm i cap-codepush@2
-```
-#### Capacitor 4
-```
-npm i cap-codepush@1
-```
+已有 CodePush 服务和应用的项目可直接使用现有配置。首次接入时，先在服务端为 Android 和 iOS 各创建一个应用。下面是兼容 CLI 的示例，请替换服务地址和应用名。
 
-## Add App to the CodePush Server via CLI
-
-### Install the CLI
-- [https://github.com/shm-open/code-push-cli](https://github.com/shm-open/code-push-cli)
-
-### Authentication
-
-#### Authenticate the CLI to your server
-Don't have a Codepush Server?
-- [https://github.com/lisong/code-push-server](https://github.com/lisong/code-push-server)
-
-```bash
-code-push register https://your-codepush-server-ip:10443
-```
-
-Use your own credentials provided by the server admin.
-
-#### Register a New App
-
-Each app must have two versions:
-
-- One for Android (suffix `-android`)
-    
-- One for iOS (suffix `-ios`)
-    
-
-The **platform** can be `ios` or `android`.
-
-The **technology** to select is `cordova`, even if you are using Capacitor.
-
-```bash
-code-push app add <app-name-with-suffix> <platform> <technology>
-
-# Example (execute both for each app):
-code-push app add myapp-ios ios cordova
+```sh
+npm install -g @shm-open/code-push-cli
+code-push login https://codepush.example.com
 code-push app add myapp-android android cordova
+code-push app add myapp-ios ios cordova
 ```
 
-### Project Integration
+从各平台应用的 `Staging` 部署取得对应的 deployment key。把下面的 `CodePush` 配置合入 `capacitor.config.ts` 的 `plugins`，保留已有插件。示例从构建环境读取两个平台的值；请在运行 `npx cap sync` 前设置所需的环境变量。
 
-Add the following snippet in `app.component.ts`:
-
-Example with Ionic+Angular
 ```ts
-import { CodePush, InstallMode } from 'cap-codepush';
-
-async ngOnInit() {
-    await this.initializeCodepush();
-}
-
-private async initializeCodepush() {
-  CodePush.sync({
-    onSyncStatusChanged: (syncStatus) => { 
-      console.log('Sync status changed: ', syncStatus);
-    },
-    installMode: InstallMode.IMMEDIATE,
-  }).then(
-    (status) => {
-      if (status) {
-        console.log(status);
-      }
-    },
-    (error) => {
-      if (error) {
-        console.log(error);
-      }
-    }
-  );
-}
-```
-
-Update `capacitor.config.ts` with:
-
-```js
 plugins: {
   CodePush: {
-    SERVER_URL: "https://your-codepush-server.com:10443/",
-    IOS_DEPLOY_KEY: IS_DEV ? "[your development key]" : "[your production key]",
-    ANDROID_DEPLOY_KEY: IS_DEV ? "[your development key]" : "[your production key]",
-  }
+    SERVER_URL: 'https://codepush.example.com',
+    ANDROID_DEPLOY_KEY: process.env['CODEPUSH_ANDROID_DEPLOY_KEY'],
+    IOS_DEPLOY_KEY: process.env['CODEPUSH_IOS_DEPLOY_KEY'],
+  },
+},
+```
+
+配置完成后运行 `npx cap sync android` 或 `npx cap sync ios`，再构建并安装原生应用。切换到 Production 时，使用该平台 Production 部署对应的配置。
+
+## 在应用启动时检查更新
+
+在应用完成初始化、首屏已可使用后调用一次 `checkForUpdates()`。Ionic 应用可以在 `Platform.ready()` 和必要的启动逻辑完成后调用。请在调用处处理 Promise 的拒绝，以便报告网络或服务错误。
+
+```ts
+import { Capacitor } from '@capacitor/core';
+import { codePush, InstallMode } from '@utsource/capacitor-codepush';
+
+export async function checkForUpdates(): Promise<void> {
+  if (!Capacitor.isNativePlatform()) return;
+
+  await codePush.notifyApplicationReady();
+  await codePush.sync({
+    updateDialog: false,
+    installMode: InstallMode.ON_NEXT_RESTART,
+    mandatoryInstallMode: InstallMode.IMMEDIATE,
+  });
 }
 ```
 
-## Releasing a New Version of Your App
+`notifyApplicationReady()` 确认当前更新已正常启动。如果新包首次启动时没有确认，下次启动可回滚。示例中的普通更新在下次重启生效，强制更新安装后立即重载。需要在后台恢复时再次检查的应用，应复用同一入口，避免同时调用多次 `sync()`。
 
-The **path to the `public` folder** is always:
+## 发布到 Staging
 
-- Android: `android/app/src/main/assets/public/`
-    
-- iOS: `ios/App/App/public/`
+先在设备上安装已配置 Staging 的原生包，再修改 Web 内容并构建。以下示例使用默认 Capacitor 平台目录；项目自定义路径时，请选择同步后**直接包含 `index.html`** 的资源目录。`1.0.0` 是示例原生版本，Android 对应 `versionName`，iOS 对应 `CFBundleShortVersionString`。
 
-#### Manual Release
+**Android**
 
-```bash
-ionic cap sync # synchronize Ionic with native project
-code-push release <app-name> <public-folder-path> <target-version> -d <deployment>
-
-# Example:
-ionic cap sync
-
-code-push release myapp-android android/app/src/main/assets/public/ 1.0.0 -d "Production"
-
-code-push release myapp-ios ios/App/App/public/ 1.0.0 -d "Production"
+```sh
+npm run build
+npx cap sync android
+code-push release myapp-android android/app/src/main/assets/public 1.0.0 -d Staging
 ```
 
-## Useful Commands
+**iOS**
 
-**List all apps available on the CodePush server**
-
-```bash
-code-push app ls
+```sh
+npm run build
+npx cap sync ios
+code-push release myapp-ios ios/App/App/public 1.0.0 -d Staging
 ```
 
-**List all deployments for a given app**
+在对应平台启动应用，等待同步完成。按上面的普通更新策略，关闭并重新启动应用，检查页面变更以及启动确认。可以使用 `code-push deployment history myapp-android Staging` 查看该部署的发布记录。
 
-```bash
-code-push deployment ls <app-name>
+## 参考
 
-# To show deployment tokens as well:
-code-push deployment ls <app-name> -k
-
-# Example:
-code-push deployment ls myapp-ios
-```
-
-### Delete All Deployments for an App
-
-⚠️ This command will **not** rollback updates already installed by users.
-
-```bash
-code-push deployment clear <app-name> <deployment-name>
-
-# Example:
-code-push deployment clear myapp-android Production
-code-push deployment clear myapp-android Staging
-```
+- [CodePush 服务端](https://github.com/lisong/code-push-server)
+- [配套 CLI](https://github.com/shm-open/code-push-cli)
+- [原插件文档](./ORIGINAL_README.md)

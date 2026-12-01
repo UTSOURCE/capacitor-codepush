@@ -1,6 +1,9 @@
 {
-  "name": "cap-codepush",
+  "name": "@utsource/capacitor-codepush",
   "version": "9.0.0",
+  "publishConfig": {
+    "access": "public"
+  },
   "description": "CodePush plugin for Capacitor 9.",
   "files": [
     "android/src/",
@@ -14,6 +17,7 @@
     "Package.swift",
     "CapCodePush.podspec",
     "README.md",
+    "README.en.md",
     "ORIGINAL_README.md",
     "LICENSE.md",
     "SUPPORT.md",
