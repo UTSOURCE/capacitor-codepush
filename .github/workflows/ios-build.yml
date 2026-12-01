@@ -16,6 +16,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
+      - name: Check native manifest hashes against the publisher format
+        run: bash test/ios-manifest-hash.sh
       - name: Install the packaged plugin in a Capacitor 9 app
         run: |
           mkdir "$RUNNER_TEMP/consumer"
