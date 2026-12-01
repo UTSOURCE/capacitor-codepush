@@ -5,6 +5,10 @@ let package = Package(
     name: "CapCodepush",
     platforms: [.iOS(.v16)],
     products: [
+        // Capacitor derives the SPM product name from the scoped npm package.
+        .library(
+            name: "UtsourceCapacitorCodepush",
+            targets: ["CodePushPlugin"]),
         .library(
             name: "CapCodepush",
             targets: ["CodePushPlugin"])

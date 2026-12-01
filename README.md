@@ -11,7 +11,7 @@
 **Capacitor 9**
 
 ```sh
-npm install @utsource/capacitor-codepush@9.0.0 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
+npm install @utsource/capacitor-codepush@9.0.1 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
 ```
 
 **Capacitor 8**
