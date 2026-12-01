@@ -1,6 +1,6 @@
 {
   "name": "cap-codepush",
-  "version": "8.0.0",
+  "version": "8.0.1",
   "description": "CodePush Plugin for Capacitor. Working with Capacitor 8.",
   "files": [
     "android/src/",
