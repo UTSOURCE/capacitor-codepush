@@ -96,13 +96,7 @@ export class LocalPackage extends Package {
                         this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
                     }
                     else {
-                        if (deploymentResult.isDiffUpdate) {
-                            // verifyHash
-                            this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
-                        }
-                        else {
-                            resolve();
-                        }
+                        this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
                     }
                 }
             };

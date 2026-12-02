@@ -10,7 +10,7 @@ const source = ts.transpileModule(
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2017 } }
 ).outputText;
 
-function load(preflightError) {
+function load(preflightError, computedHash = 'expected-content') {
     const effects = [];
     const exports = {};
     const dependencies = {
@@ -21,11 +21,16 @@ function load(preflightError) {
             copyUnassignedMembers() {},
             invokeErrorCallback: (error, callback) => callback(error)
         } },
-        './fileUtil': { FileUtil: { cleanDataDirectory: async () => 'unzipped' } },
+        './fileUtil': { FileUtil: {
+            cleanDataDirectory: async () => 'unzipped',
+            fileExists: async () => false
+        } },
         './installMode': { InstallMode: { IMMEDIATE: 0, ON_NEXT_RESTART: 1 } },
         './nativeAppInfo': { NativeAppInfo: { isPendingUpdate: async () => false } },
         './nativeCodePushPlugin': { CodePush: {
             unzip: async () => {},
+            getPublicKey: async () => ({ value: null }),
+            getPackageHash: async () => ({ value: computedHash }),
             preInstall: async () => {
                 effects.push('preflight');
                 if (preflightError) throw preflightError;
@@ -46,9 +51,12 @@ function load(preflightError) {
     LocalPackage.handleDeployment = async () => ({ deployDir: 'target', isDiffUpdate: false });
     LocalPackage.getCurrentOrDefaultPackage = async () => ({});
     LocalPackage.backupPackageInformationFile = async () => { effects.push('backup'); };
+    const verifyPackage = LocalPackage.prototype.verifyPackage;
     LocalPackage.prototype.verifyPackage = async () => {};
     LocalPackage.prototype.writeNewPackageMetadata = async () => { effects.push('metadata'); };
-    return { pkg: new LocalPackage(), effects };
+    const pkg = new LocalPackage();
+    pkg.packageHash = 'expected-content';
+    return { pkg, effects, verifyPackage };
 }
 
 test('a missing entry point preserves stable metadata and prevents native installation', async () => {
@@ -62,4 +70,17 @@ test('a valid package passes preflight before backup, metadata replacement and i
     const { pkg, effects } = load();
     assert.equal(await pkg.install({ installMode: 0 }), 0);
     assert.deepEqual(effects, ['preflight', 'backup', 'metadata', 'install']);
+});
+
+test('an unsigned full package with missing or changed content fails integrity verification', async () => {
+    const { pkg, verifyPackage } = load(undefined, 'altered-content');
+    await assert.rejects(
+        verifyPackage.call(pkg, { deployDir: 'target', isDiffUpdate: false }),
+        /data integrity check/
+    );
+});
+
+test('an intact unsigned full package passes integrity verification', async () => {
+    const { pkg, verifyPackage } = load();
+    await verifyPackage.call(pkg, { deployDir: 'target', isDiffUpdate: false });
 });

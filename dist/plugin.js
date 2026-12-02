@@ -701,13 +701,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                             this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
                         }
                         else {
-                            if (deploymentResult.isDiffUpdate) {
-                                // verifyHash
-                                this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
-                            }
-                            else {
-                                resolve();
-                            }
+                            this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
                         }
                     }
                 };
