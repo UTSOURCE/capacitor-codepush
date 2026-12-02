@@ -11,6 +11,7 @@
 #import "StatusReport.h"
 #import "UpdateHashUtils.h"
 #import "Utilities.h"
+#import <CommonCrypto/CommonDigest.h>
 #import <Capacitor/Capacitor.h>
 #if __has_include("CodePushZipFoundation-Swift.h")
 #import "CodePushZipFoundation-Swift.h"
@@ -29,6 +30,9 @@
 @interface CodePushDownload : NSObject
 @property(nonatomic, strong) CAPPluginCall *call;
 @property(nonatomic, strong) NSURL *archive;
+@property(nonatomic, strong) NSURL *resumeFile;
+@property(nonatomic) BOOL resumed;
+@property(nonatomic) BOOL cancelled;
 @property(nonatomic, strong) NSURLSessionDownloadTask *task;
 @property(nonatomic, strong) NSError *writeError;
 @property(nonatomic, assign) BOOL progress;
@@ -56,9 +60,11 @@
 @property(readwrite, assign, nonatomic) NSString *getPublicKey;
 @property(nonatomic, strong) NSURLSession *downloadSession;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, CodePushDownload *> *downloads;
+@property(nonatomic) BOOL activationFailed;
 
 - (void)setServerBasePath:(NSString *)serverPath;
 - (NSURL *)downloadArchive:(NSString *)identifier;
+- (BOOL)activatePending;
 
 @end
 
@@ -166,33 +172,28 @@ StatusReport *rollbackStatusReport = nil;
   }
 }
 
-- (void)handleUnconfirmedInstall:(BOOL)navigate {
+- (BOOL)handleUnconfirmedInstall {
   if ([CodePushPackageManager installNeedsConfirmation]) {
     /* save reporting status */
     CodePushPackageMetadata *currentMetadata =
         [CodePushPackageManager getCurrentPackageMetadata];
-    rollbackStatusReport =
+    if (![CodePushPackageManager revertToPreviousVersion:nil]) return NO;
+    if (currentMetadata) rollbackStatusReport =
         [[StatusReport alloc] initWithStatus:UPDATE_ROLLED_BACK
                                     andLabel:currentMetadata.label
                                andAppVersion:currentMetadata.appVersion
                             andDeploymentKey:currentMetadata.deploymentKey];
-    [CodePushPackageManager clearInstallNeedsConfirmation];
-    [CodePushPackageManager revertToPreviousVersion];
-    if (navigate) {
-      CodePushPackageMetadata *currentMetadata =
-          [CodePushPackageManager getCurrentPackageMetadata];
-      bool revertSuccess = (nil != currentMetadata &&
-                            [self loadPackage:currentMetadata.localPath]);
-      if (!revertSuccess) {
-        /* first update failed, go back to binary version */
-        [self loadStoreVersion];
-      }
-    }
   }
+  return YES;
 }
 
 - (void)notifyApplicationReady:(CAPPluginCall *)call {
   BOOL awaitingConfirmation = [CodePushPackageManager installNeedsConfirmation];
+  NSError *error;
+  if (self.activationFailed || (awaitingConfirmation && ![CodePushPackageManager transitionToConfirmed:YES error:&error])) {
+    [call reject:@"Could not confirm the update." :nil :error :@{}];
+    return;
+  }
   if ([CodePushPackageManager isBinaryFirstRun]) {
     // Report first run of a binary version app
     [CodePushPackageManager markBinaryFirstRunFlag];
@@ -230,7 +231,6 @@ StatusReport *rollbackStatusReport = nil;
 
   // Mark the update as confirmed and not requiring a rollback
   if (awaitingConfirmation) {
-    [CodePushPackageManager clearInstallNeedsConfirmation];
     [CodePushPackageManager cleanOldPackage];
   }
   [call resolve];
@@ -277,24 +277,13 @@ StatusReport *rollbackStatusReport = nil;
       [call reject:@"The running update must be confirmed before installing another update." :nil :nil :@{}];
       return;
     }
-    NSURL *documents = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
-    NSURL *current = [documents URLByAppendingPathComponent:@"codepush/currentPackage.json"];
     NSError *error;
-    if (![CodePushPackageManager getPendingInstall] && [[NSFileManager defaultManager] fileExistsAtPath:current.path]) {
-      NSURL *backup = [documents URLByAppendingPathComponent:@"codepush/oldPackage.json"];
-      NSData *previous = [NSData dataWithContentsOfURL:current options:0 error:&error];
-      if (!previous || ![previous writeToURL:backup options:NSDataWritingAtomic error:&error]) {
-        [call reject:@"Could not back up update metadata." :nil :error :@{}];
-        return;
-      }
-    }
-    if (![[metadata dataUsingEncoding:NSUTF8StringEncoding] writeToURL:current options:NSDataWritingAtomic error:&error]) {
+    if (![CodePushPackageManager installManifest:metadata options:options error:&error]) {
       [call reject:@"Could not write update metadata." :nil :error :@{}];
       return;
     }
-  }
-
-  if (immediate) {
+    didUpdate = immediate;
+  } else if (immediate) {
     [CodePushPackageManager clearPendingInstall];
     [self markUpdate];
   } else {
@@ -316,6 +305,15 @@ StatusReport *rollbackStatusReport = nil;
   NSURL *cache = [[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] firstObject];
   NSURL *folder = [cache URLByAppendingPathComponent:@"codepush" isDirectory:YES];
   return [folder URLByAppendingPathComponent:[identifier stringByAppendingString:@".zip"]];
+}
+
+- (NSURL *)resumeFileForURL:(NSURL *)url archive:(NSURL *)archive {
+  NSData *bytes = [url.absoluteString dataUsingEncoding:NSUTF8StringEncoding];
+  unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+  CC_SHA256(bytes.bytes, (CC_LONG)bytes.length, digest);
+  NSMutableString *name = [NSMutableString string];
+  for (NSUInteger i = 0; i < sizeof(digest); i++) [name appendFormat:@"%02x", digest[i]];
+  return [[archive URLByDeletingLastPathComponent] URLByAppendingPathComponent:[name stringByAppendingString:@".resume"]];
 }
 
 - (void)downloadUpdate:(CAPPluginCall *)call {
@@ -351,7 +349,17 @@ StatusReport *rollbackStatusReport = nil;
     download.call = call;
     download.archive = archive;
     download.progress = [[call.options objectForKey:@"progress"] boolValue];
-    download.task = [self.downloadSession downloadTaskWithURL:url];
+    download.resumeFile = [self resumeFileForURL:url archive:archive];
+    NSData *resumeData = [NSData dataWithContentsOfURL:download.resumeFile];
+    if (resumeData.length) {
+      [[NSFileManager defaultManager] removeItemAtURL:download.resumeFile error:nil];
+      download.task = [self.downloadSession downloadTaskWithResumeData:resumeData];
+      download.resumed = YES;
+    } else {
+      NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url];
+      [request setValue:@"identity" forHTTPHeaderField:@"Accept-Encoding"];
+      download.task = [self.downloadSession downloadTaskWithRequest:request];
+    }
     download.task.taskDescription = identifier;
     self.downloads[identifier] = download;
     [download.task resume];
@@ -361,7 +369,15 @@ StatusReport *rollbackStatusReport = nil;
 - (void)cancelDownload:(CAPPluginCall *)call {
   NSString *identifier = [call.options objectForKey:@"id"];
   @synchronized (self) {
-    if (identifier) [self.downloads[identifier].task cancel];
+    if (identifier && self.downloads[identifier]) {
+      self.downloads[identifier].cancelled = YES;
+      [self.downloads[identifier].task cancel];
+    } else {
+      NSString *address = [self getString:call field:@"url" defaultValue:nil];
+      NSURL *archive = [self downloadArchive:identifier];
+      NSURL *url = address ? [NSURL URLWithString:address] : nil;
+      if (archive && url.host) [[NSFileManager defaultManager] removeItemAtURL:[self resumeFileForURL:url archive:archive] error:nil];
+    }
   }
   [call resolve];
 }
@@ -389,14 +405,40 @@ StatusReport *rollbackStatusReport = nil;
       didFinishDownloadingToURL:(NSURL *)location {
   CodePushDownload *download = [self downloadForTask:task];
   if (!download) return;
-  NSInteger status = [(NSHTTPURLResponse *)task.response statusCode];
-  if (status < 200 || status >= 300) {
+  NSHTTPURLResponse *response = (NSHTTPURLResponse *)task.response;
+  NSInteger status = response.statusCode;
+  if (status != 200 && !(status == 206 && download.resumed)) {
     download.writeError = [NSError errorWithDomain:@"CodePushDownload" code:status userInfo:@{
       NSLocalizedDescriptionKey: [NSString stringWithFormat:@"HTTP %ld", (long)status]
     }];
     return;
   }
   NSError *error;
+  if (status == 200 && response.expectedContentLength >= 0 && ![response valueForHTTPHeaderField:@"Content-Encoding"]) {
+    NSNumber *size;
+    if (![location getResourceValue:&size forKey:NSURLFileSizeKey error:&error] || size.longLongValue != response.expectedContentLength) {
+      download.writeError = [NSError errorWithDomain:@"CodePushDownload" code:200 userInfo:@{
+        NSLocalizedDescriptionKey: @"Incomplete update download."
+      }];
+      return;
+    }
+  }
+  if (status == 206) {
+    NSString *range = [response valueForHTTPHeaderField:@"Content-Range"];
+    NSScanner *scanner = [NSScanner scannerWithString:range ?: @""];
+    long long start, end, total;
+    NSNumber *size;
+    if (![scanner scanString:@"bytes" intoString:nil] || ![scanner scanLongLong:&start] ||
+        ![scanner scanString:@"-" intoString:nil] || ![scanner scanLongLong:&end] ||
+        ![scanner scanString:@"/" intoString:nil] || ![scanner scanLongLong:&total] ||
+        !scanner.isAtEnd || start < 0 || start > end || total <= 0 || end != total - 1 ||
+        ![location getResourceValue:&size forKey:NSURLFileSizeKey error:&error] || size.longLongValue != total) {
+      download.writeError = [NSError errorWithDomain:@"CodePushDownload" code:206 userInfo:@{
+        NSLocalizedDescriptionKey: @"Incomplete resumed update download."
+      }];
+      return;
+    }
+  }
   if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:download.archive error:&error]) {
     download.writeError = error;
   }
@@ -406,6 +448,12 @@ StatusReport *rollbackStatusReport = nil;
   CodePushDownload *download;
   @synchronized (self) {
     download = self.downloads[task.taskDescription];
+    if (!download) return;
+    NSData *resumeData = error.userInfo[NSURLSessionDownloadTaskResumeData];
+    if (!download.cancelled && [resumeData isKindOfClass:[NSData class]] && resumeData.length &&
+        !download.writeError && (!download.resumed || task.countOfBytesReceived > 0)) {
+      [resumeData writeToURL:download.resumeFile options:NSDataWritingAtomic error:nil];
+    }
     [self.downloads removeObjectForKey:task.taskDescription];
     if (self.downloads.count == 0) {
       [self.downloadSession finishTasksAndInvalidate];
@@ -413,6 +461,7 @@ StatusReport *rollbackStatusReport = nil;
     }
   }
   NSError *failure = error ?: download.writeError;
+  if (download.cancelled && !failure) failure = [NSError errorWithDomain:NSURLErrorDomain code:NSURLErrorCancelled userInfo:nil];
   if (failure) {
     [[NSFileManager defaultManager] removeItemAtURL:download.archive error:nil];
     [download.call reject:@"Update download failed." :nil :failure :@{}];
@@ -449,12 +498,8 @@ StatusReport *rollbackStatusReport = nil;
       [CodePushPackageManager getCurrentPackageMetadata];
   if (deployedPackageMetadata && deployedPackageMetadata.localPath &&
       [self getStartPageURLForLocalPackage:deployedPackageMetadata.localPath]) {
-    [self loadPackage:deployedPackageMetadata.localPath];
     InstallOptions *pendingInstall = [CodePushPackageManager getPendingInstall];
-    if (pendingInstall) {
-      [self markUpdate];
-      [CodePushPackageManager clearPendingInstall];
-    }
+    if (!pendingInstall || [self activatePending]) [self loadPackage:deployedPackageMetadata.localPath];
   } else {
     [self loadStoreVersion];
   }
@@ -463,6 +508,12 @@ StatusReport *rollbackStatusReport = nil;
 - (void)markUpdate {
   didUpdate = YES;
   [CodePushPackageManager markInstallNeedsConfirmation];
+}
+
+- (BOOL)activatePending {
+  self.activationFailed = ![CodePushPackageManager transitionToConfirmed:NO error:nil];
+  if (!self.activationFailed) didUpdate = YES;
+  return !self.activationFailed;
 }
 
 - (void)preInstall:(CAPPluginCall *)call {
@@ -585,17 +636,11 @@ StatusReport *rollbackStatusReport = nil;
              name:UIApplicationWillResignActiveNotification
            object:nil];
   InstallOptions *pendingInstall = [CodePushPackageManager getPendingInstall];
-  if (!pendingInstall) {
-    [self handleUnconfirmedInstall:NO];
-  }
-
-  [self navigateToLocalDeploymentIfExists];
-  // handle both ON_NEXT_RESUME and ON_NEXT_RESTART - the application might have
-  // been killed after transitioning to the background
-  if (pendingInstall && (pendingInstall.installMode == ON_NEXT_RESTART ||
-                         pendingInstall.installMode == ON_NEXT_RESUME)) {
-    [self markUpdate];
-    [CodePushPackageManager clearPendingInstall];
+  self.activationFailed = !(pendingInstall ? [self activatePending] : [self handleUnconfirmedInstall]);
+  if (self.activationFailed || (rollbackStatusReport && ![CodePushPackageManager getCurrentPackageMetadata])) {
+    [self loadStoreVersion];
+  } else {
+    [self navigateToLocalDeploymentIfExists];
   }
 }
 
@@ -610,11 +655,7 @@ StatusReport *rollbackStatusReport = nil;
     CodePushPackageMetadata *deployedPackageMetadata =
         [CodePushPackageManager getCurrentPackageMetadata];
     if (deployedPackageMetadata && deployedPackageMetadata.localPath) {
-      bool applied = [self loadPackage:deployedPackageMetadata.localPath];
-      if (applied) {
-        [self markUpdate];
-        [CodePushPackageManager clearPendingInstall];
-      }
+      if ([self activatePending]) [self loadPackage:deployedPackageMetadata.localPath];
     }
   } else if ([CodePushReportingManager hasFailedReport]) {
     [CodePushReportingManager
@@ -662,13 +703,9 @@ StatusReport *rollbackStatusReport = nil;
 }
 
 - (void)loadStoreVersion {
-  NSString *mainBundlePath = [[NSBundle mainBundle] bundlePath];
-  NSString *configStartPage = [self getConfigLaunchUrl];
-  NSArray *realLocationArray = @[ mainBundlePath, @"public", configStartPage ];
-  NSString *mainPageLocation = [NSString pathWithComponents:realLocationArray];
+  NSString *mainPageLocation = [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@"public/index.html"];
   if ([[NSFileManager defaultManager] fileExistsAtPath:mainPageLocation]) {
-    NSURL *mainPagePath = [NSURL fileURLWithPath:mainPageLocation];
-    [self loadURL:mainPagePath];
+    [self setServerBasePath:mainPageLocation];
   }
 }
 

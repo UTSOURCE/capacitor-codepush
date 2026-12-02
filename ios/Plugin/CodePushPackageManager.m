@@ -11,12 +11,69 @@ NSString* const NotConfirmedInstallKey = @"NOT_CONFIRMED_INSTALL";
 NSString* const IsBinaryFirstRunKey = @"FIRST_RUN";
 NSString* const OldPackageManifestName = @"oldPackage.json";
 NSString* const CurrentPackageManifestName = @"currentPackage.json";
+static NSString *const Activation = @"codePushInstallMode";
+static NSString *const MinBackground = @"codePushMinimumBackgroundDuration";
+
++ (NSURL *)manifestURL:(NSString *)name {
+    NSURL *documents = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+    return [[documents URLByAppendingPathComponent:@"codepush"] URLByAppendingPathComponent:name];
+}
+
++ (NSMutableDictionary *)manifestAtURL:(NSURL *)url error:(NSError **)error {
+    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:error];
+    id manifest = data ? [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:error] : nil;
+    return [manifest isKindOfClass:[NSMutableDictionary class]] ? manifest : nil;
+}
+
++ (BOOL)writeManifest:(NSDictionary *)manifest toURL:(NSURL *)url error:(NSError **)error {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:manifest options:0 error:error];
+    return data && [data writeToURL:url options:NSDataWritingAtomic error:error];
+}
+
++ (BOOL)installManifest:(NSString *)metadata options:(InstallOptions *)options error:(NSError **)error {
+    NSURL *current = [self manifestURL:CurrentPackageManifestName];
+    NSURL *backup = [self manifestURL:OldPackageManifestName];
+    NSMutableDictionary *next = [NSJSONSerialization JSONObjectWithData:[metadata dataUsingEncoding:NSUTF8StringEncoding]
+        options:NSJSONReadingMutableContainers error:error];
+    if (![next isKindOfClass:[NSMutableDictionary class]]) return NO;
+    if (![self getPendingInstall] && [[NSFileManager defaultManager] fileExistsAtPath:current.path]) {
+        NSMutableDictionary *stable = [self manifestAtURL:current error:error];
+        if (!stable) return NO;
+        stable[Activation] = @(-1);
+        if (![self writeManifest:stable toURL:backup error:error]) return NO;
+    } else if (![[NSFileManager defaultManager] fileExistsAtPath:current.path] &&
+               [[NSFileManager defaultManager] fileExistsAtPath:backup.path] &&
+               ![[NSFileManager defaultManager] removeItemAtURL:backup error:error]) {
+        return NO;
+    }
+    next[Activation] = @(options.installMode);
+    next[MinBackground] = @(options.minimumBackgroundDuration);
+    return [self writeManifest:next toURL:current error:error];
+}
+
++ (BOOL)transitionToConfirmed:(BOOL)confirmed error:(NSError **)error {
+    NSURL *current = [self manifestURL:CurrentPackageManifestName];
+    NSMutableDictionary *manifest = [self manifestAtURL:current error:error];
+    if (!manifest && [[NSFileManager defaultManager] fileExistsAtPath:current.path]) return NO;
+    if (manifest[Activation]) {
+        manifest[Activation] = confirmed ? @(-1) : @(IMMEDIATE);
+        return [self writeManifest:manifest toURL:current error:error];
+    }
+    if (confirmed) [self clearInstallNeedsConfirmation];
+    else {
+        [self markInstallNeedsConfirmation];
+        [self clearPendingInstall];
+    }
+    return YES;
+}
 
 +(void)cleanOldPackage {
     CodePushPackageMetadata* oldMetadata = [self getOldPackageMetadata];
 
     // delete the package folder
-    [self cleanPackageDirectory:oldMetadata];
+    if (oldMetadata.localPath && ![oldMetadata.localPath isEqualToString:[self getCurrentPackageMetadata].localPath]) {
+        [self cleanPackageDirectory:oldMetadata];
+    }
 
     // delete the downloads folder
     [self cleanDownloads];
@@ -105,6 +162,15 @@ NSString* const CurrentPackageManifestName = @"currentPackage.json";
 }
 
 + (InstallOptions*)getPendingInstall{
+    NSDictionary *current = [self manifestAtURL:[self manifestURL:CurrentPackageManifestName] error:nil];
+    if (current[Activation]) {
+        NSInteger mode = [current[Activation] integerValue];
+        if (mode != ON_NEXT_RESTART && mode != ON_NEXT_RESUME) return nil;
+        InstallOptions *options = [[InstallOptions alloc] init];
+        options.installMode = mode;
+        options.minimumBackgroundDuration = [current[MinBackground] intValue];
+        return options;
+    }
     NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
     NSData* serializedPendingInstall = [[preferences objectForKey:PendingInstallKey] mutableCopy];
     if (serializedPendingInstall) {
@@ -145,6 +211,8 @@ NSString* const CurrentPackageManifestName = @"currentPackage.json";
 }
 
 + (BOOL)installNeedsConfirmation {
+    NSNumber *mode = [self manifestAtURL:[self manifestURL:CurrentPackageManifestName] error:nil][Activation];
+    if (mode) return mode.integerValue == IMMEDIATE;
     NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
     BOOL notConfirmedInstall = [preferences boolForKey:NotConfirmedInstallKey];
     return notConfirmedInstall;
@@ -157,9 +225,7 @@ NSString* const CurrentPackageManifestName = @"currentPackage.json";
 
 + (CodePushPackageMetadata*)readPackageManifest:(NSString*)manifestName {
     // check if the file exists
-    NSString* documentLocation = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) objectAtIndex:0];
-    NSArray* manifestLocationArray = @[documentLocation, @"codepush", manifestName];
-    NSString* manifestLocation = [NSString pathWithComponents:manifestLocationArray];
+    NSString* manifestLocation = [self manifestURL:manifestName].path;
     if ([[NSFileManager defaultManager] fileExistsAtPath:manifestLocation]) {
         // read the package manifest
         NSString* content = [NSString stringWithContentsOfFile:manifestLocation encoding:NSUTF8StringEncoding  error:NULL];
@@ -173,32 +239,29 @@ NSString* const CurrentPackageManifestName = @"currentPackage.json";
 
 }
 
-+ (void)revertToPreviousVersion {
-    /* clean the current package */
++ (BOOL)revertToPreviousVersion:(NSError **)error {
     CodePushPackageMetadata* failedMetadata = [self getCurrentPackageMetadata];
-    if (nil != failedMetadata.packageHash) {
-        [self saveFailedUpdate:failedMetadata.packageHash];
+    NSURL *current = [self manifestURL:CurrentPackageManifestName];
+    NSURL *backup = [self manifestURL:OldPackageManifestName];
+    NSString *stablePath = nil;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:backup.path]) {
+        NSMutableDictionary *stable = [self manifestAtURL:backup error:error];
+        stablePath = stable[@"localPath"];
+        if (!stablePath.length) return NO;
+        stable[Activation] = @(-1);
+        if (![self writeManifest:stable toURL:current error:error]) return NO;
+    } else if ([[NSFileManager defaultManager] fileExistsAtPath:current.path] &&
+               ![[NSFileManager defaultManager] removeItemAtURL:current error:error]) {
+        return NO;
     }
-    [self cleanPackageDirectory:failedMetadata];
-
-    /* replace the current metadata file with the old one */
-    NSString* documentLocation = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) objectAtIndex:0];
-    NSArray* oldManifestArray = @[documentLocation, @"codepush", OldPackageManifestName];
-    NSArray* currentManifestArray = @[documentLocation, @"codepush", CurrentPackageManifestName];
-
-    NSString* oldManifestLocation = [NSString pathWithComponents:oldManifestArray];
-    NSString* currentManifestLocation = [NSString pathWithComponents:currentManifestArray];
-
-    if ([[NSFileManager defaultManager] fileExistsAtPath:currentManifestLocation]) {
-        [[NSFileManager defaultManager] removeItemAtPath:currentManifestLocation error:nil];
+    [self clearInstallNeedsConfirmation];
+    [self clearPendingInstall];
+    if (failedMetadata && ![stablePath isEqualToString:failedMetadata.localPath]) {
+        if (failedMetadata.packageHash) [self saveFailedUpdate:failedMetadata.packageHash];
+        [self cleanPackageDirectory:failedMetadata];
     }
-
-    /* move the old manifest to the curent location */
-    if ([[NSFileManager defaultManager] fileExistsAtPath:oldManifestLocation]) {
-        [[NSFileManager defaultManager] moveItemAtPath:oldManifestLocation toPath:currentManifestLocation error:nil];
-    }
-
     [self cleanDownloads];
+    return YES;
 }
 
 @end

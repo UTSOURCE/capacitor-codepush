@@ -302,8 +302,11 @@ export class LocalPackage extends Package implements ILocalPackage {
     }
 
     private static async copyCurrentPackage(newPackageLocation: string, ignoreList: string[]): Promise<void> {
+        const packageFile = await NativeAppInfo.isPendingUpdate()
+            ? LocalPackage.OldPackageInfoFile
+            : LocalPackage.PackageInfoFile;
         const currentPackagePath = await new Promise<string | void>(resolve => {
-            LocalPackage.getPackage(LocalPackage.PackageInfoFile, (currentPackage: LocalPackage) => resolve(currentPackage.localPath), () => resolve());
+            LocalPackage.getPackage(packageFile, (currentPackage: LocalPackage) => resolve(currentPackage.localPath), () => resolve());
         });
 
         newPackageLocation = currentPackagePath ? newPackageLocation : newPackageLocation + "/public";

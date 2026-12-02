@@ -5,7 +5,9 @@
 @interface CodePushPackageManager : NSObject
 
 + (void)cleanOldPackage;
-+ (void)revertToPreviousVersion;
++ (BOOL)revertToPreviousVersion:(NSError **)error;
++ (BOOL)installManifest:(NSString *)metadata options:(InstallOptions *)options error:(NSError **)error;
++ (BOOL)transitionToConfirmed:(BOOL)confirmed error:(NSError **)error;
 + (CodePushPackageMetadata *)getCurrentPackageMetadata;
 + (void)clearFailedUpdates;
 + (void)cleanDeployments;

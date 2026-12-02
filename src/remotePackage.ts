@@ -112,7 +112,7 @@ export class RemotePackage extends Package implements IRemotePackage {
     if (!active) return;
     active.controller.abort();
     const finished = active.result.catch(() => {});
-    await NativeCodePush.cancelDownload({ id: active.id });
+    await NativeCodePush.cancelDownload({ id: active.id, url: this.downloadUrl });
     await finished;
   }
 }

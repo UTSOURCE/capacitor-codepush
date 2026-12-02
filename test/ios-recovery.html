@@ -1,0 +1,45 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><title>CodePush native recovery test</title>
+<body><pre id="result">Running</pre><script>
+const native = (plugin, method, options = {}) => window.Capacitor.nativePromise(plugin, method, options);
+const files = (method, options) => native('Filesystem', method, { directory: 'DOCUMENTS', ...options });
+const plugin = (method, options) => native('CodePush', method, options);
+const record = text => files('writeFile', { path: 'probe-result', data: text, encoding: 'utf8' });
+
+async function run() {
+  let phase = '';
+  try { phase = (await files('readFile', { path: 'probe-result', encoding: 'utf8' })).data; } catch {}
+  if (phase === 'PENDING') {
+    const current = JSON.parse((await files('readFile', { path: 'codepush/currentPackage.json', encoding: 'utf8' })).data);
+    if (current.codePushInstallMode !== 0 || (await plugin('isPendingUpdate')).value) throw Error('missing first-launch marker');
+    if (document.body.dataset.candidate !== 'yes') throw Error('candidate page was not loaded');
+    return record('UNCONFIRMED');
+  }
+  if (phase === 'UNCONFIRMED') {
+    if (document.body.dataset.candidate === 'yes') throw Error('candidate remained active');
+    const { files: entries } = await files('readdir', { path: 'codepush' });
+    if (entries.some(e => e.name === 'currentPackage.json')) throw Error('failed metadata retained');
+    return record('PASS');
+  }
+  for (const name of ['ios-resume', 'ios-ignore']) {
+    const id = name === 'ios-resume' ? 'a'.repeat(32) : 'b'.repeat(32);
+    const options = { id, url: 'http://localhost:FIXTURE_PORT/' + name, progress: false };
+    let interrupted = false;
+    try { await plugin('downloadUpdate', options); } catch { interrupted = true; }
+    if (!interrupted) throw Error('fixture did not interrupt the download');
+    await plugin('downloadUpdate', options);
+    const { data } = await files('readFile', { path: 'codepush/' + id + '.zip', directory: 'CACHE' });
+    const bytes = atob(data);
+    if (bytes.length !== 2097152) throw Error(name + ' size');
+    for (let i = 0; i < bytes.length; i++) if (bytes.charCodeAt(i) !== i % 251) throw Error(name + ' content');
+  }
+  const localPath = 'codepush/deploy/versions/test';
+  const html = '<!doctype html>' + document.documentElement.outerHTML.replace('<body>', '<body data-candidate="yes">');
+  await files('writeFile', { path: localPath + '/public/index.html', data: html, encoding: 'utf8', recursive: true });
+  await plugin('install', { startLocation: localPath, installMode: 1, minimumBackgroundDuration: 0,
+    packageMetadata: JSON.stringify({ localPath, label: 'fixture', appVersion: '1.0', packageHash: 'fixture' }) });
+  if (!(await plugin('isPendingUpdate')).value) throw Error('missing pending installation');
+  await record('PENDING');
+}
+// Capacitor can load the bundled page briefly before applying a deferred deployment.
+setTimeout(() => run().catch(async e => { document.querySelector('#result').textContent = String(e); await record('FAIL ' + e.message); }), 1500);
+</script></body></html>

@@ -18,14 +18,10 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URI;
 import java.net.URL;
-import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.StandardCopyOption;
 import java.security.KeyFactory;
 import java.security.PublicKey;
 import java.security.interfaces.RSAPublicKey;
@@ -56,6 +52,7 @@ public class CodePush extends Plugin {
     private boolean pluginDestroyed = false;
     private boolean didUpdate = false;
     private boolean didStartApp = false;
+    private boolean activationFailed;
     private long lastPausedTimeMs = 0;
 
     @Override
@@ -254,7 +251,19 @@ public class CodePush extends Plugin {
 
     @PluginMethod()
     public void notifyApplicationReady(PluginCall call) {
+        if (activationFailed) {
+            call.reject("Could not restore the update. Restart to retry.");
+            return;
+        }
         boolean awaitingConfirmation = this.codePushPackageManager.installNeedsConfirmation();
+        if (awaitingConfirmation) {
+            try {
+                codePushPackageManager.transition(true);
+            } catch (Exception e) {
+                call.reject("Could not confirm the update.", e);
+                return;
+            }
+        }
         if (this.codePushPackageManager.isBinaryFirstRun()) {
             // Report first run of a binary version app
             this.codePushPackageManager.saveBinaryFirstRunFlag();
@@ -280,7 +289,6 @@ public class CodePush extends Plugin {
 
         // Mark the update as confirmed and not requiring a rollback
         if (awaitingConfirmation) {
-            this.codePushPackageManager.clearInstallNeedsConfirmation();
             this.cleanOldPackageSilently();
         }
         call.resolve();
@@ -340,14 +348,9 @@ public class CodePush extends Plugin {
                     call.reject("The running update must be confirmed before installing another update.");
                     return;
                 }
-                File current = new File(getContext().getFilesDir() + CodePushPackageManager.CODEPUSH_CURRENT_PACKAGE_PATH);
-                if (this.codePushPackageManager.getPendingInstall() == null && current.exists()) {
-                    File backup = new File(getContext().getFilesDir() + CodePushPackageManager.CODEPUSH_OLD_PACKAGE_PATH);
-                    writePackageMetadata(backup, Files.readAllBytes(current.toPath()));
-                }
-                writePackageMetadata(current, metadata.getBytes(StandardCharsets.UTF_8));
-            }
-            if (immediate) {
+                codePushPackageManager.installManifest(metadata, new InstallOptions(installMode, minimumBackgroundDuration));
+                didUpdate = immediate;
+            } else if (immediate) {
                 this.codePushPackageManager.clearPendingInstall();
                 markUpdate();
             } else {
@@ -361,19 +364,6 @@ public class CodePush extends Plugin {
             if (immediate) bridge.setServerBasePath(getBasePathForPackage(startLocation));
         } catch (Exception e) {
             call.reject("Could not read webview URL: " + e.getMessage());
-        }
-    }
-
-    private void writePackageMetadata(File target, byte[] metadata) throws IOException {
-        File staging = File.createTempFile("codepush-", ".tmp", target.getParentFile());
-        try {
-            try (FileOutputStream output = new FileOutputStream(staging)) {
-                output.write(metadata);
-                output.getFD().sync();
-            }
-            Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
-        } finally {
-            staging.delete();
         }
     }
 
@@ -426,7 +416,13 @@ public class CodePush extends Plugin {
     public void cancelDownload(PluginCall call) {
         String id = call.getString("id");
         UpdateDownload download = id == null ? null : downloads.get(id);
-        if (download != null) downloadExecutor.execute(download::cancel);
+        if (download != null) {
+            download.cancel();
+        } else if (getDownloadArchive(id) != null && call.getString("url") != null) {
+            try {
+                UpdateDownload.discardPartial(new URL(call.getString("url")), getDownloadArchive(id).getParentFile());
+            } catch (MalformedURLException ignored) {}
+        }
         call.resolve();
     }
 
@@ -599,38 +595,21 @@ public class CodePush extends Plugin {
         }
     }
 
-    private void handleUnconfirmedInstall(boolean navigate) {
+    private boolean handleUnconfirmedInstall() {
         if (this.codePushPackageManager.installNeedsConfirmation()) {
             /* save status for later reporting */
             CodePushPackageMetadata currentMetadata = this.codePushPackageManager.getCurrentPackageMetadata();
-            rollbackStatusReport = new StatusReport(ReportingStatus.UPDATE_ROLLED_BACK, currentMetadata.label, currentMetadata.appVersion, currentMetadata.deploymentKey);
-
-            /* revert application to the previous version */
-            this.codePushPackageManager.clearInstallNeedsConfirmation();
-            this.codePushPackageManager.revertToPreviousVersion();
-
-            /* reload the previous version */
-            if (navigate) {
-                String url;
-                try {
-                    CodePushPackageMetadata currentPackageMetadata = this.codePushPackageManager.getCurrentPackageMetadata();
-                    url = this.getStartPageURLForPackage(currentPackageMetadata.localPath);
-                } catch (Exception e) {
-                    url = this.getConfigLaunchUrl();
-                }
-
-                final String finalURL = url;
-
-                if (!this.pluginDestroyed) {
-                    getActivity().runOnUiThread(new Runnable() {
-                        @Override
-                        public void run() {
-                            navigateToURL(finalURL);
-                        }
-                    });
-                }
+            try {
+                codePushPackageManager.revertToPreviousVersion();
+            } catch (Exception e) {
+                Utilities.logException(e);
+                return false;
+            }
+            if (currentMetadata != null) {
+                rollbackStatusReport = new StatusReport(ReportingStatus.UPDATE_ROLLED_BACK, currentMetadata.label, currentMetadata.appVersion, currentMetadata.deploymentKey);
             }
         }
+        return true;
     }
 
     private void navigateToURL(final String url) {
@@ -707,15 +686,11 @@ public class CodePush extends Plugin {
             InstallOptions pendingInstall = this.codePushPackageManager.getPendingInstall();
 
             /* Revert to the previous version if the install is not confirmed and no update is pending. */
-            if (pendingInstall == null) {
-                handleUnconfirmedInstall(false);
-            }
-
-            navigateToLocalDeploymentIfExists();
-            /* Handle ON_NEXT_RESUME and ON_NEXT_RESTART pending installations */
-            if (pendingInstall != null && (InstallMode.ON_NEXT_RESUME.equals(pendingInstall.installMode) || InstallMode.ON_NEXT_RESTART.equals(pendingInstall.installMode))) {
-                this.markUpdate();
-                this.codePushPackageManager.clearPendingInstall();
+            activationFailed = !(pendingInstall == null ? handleUnconfirmedInstall() : activatePending());
+            if (activationFailed || (rollbackStatusReport != null && codePushPackageManager.getCurrentPackageMetadata() == null)) {
+                bridge.setServerAssetPath("public");
+            } else {
+                navigateToLocalDeploymentIfExists();
             }
         } else {
             /* The application was resumed from the background. */
@@ -723,12 +698,22 @@ public class CodePush extends Plugin {
             InstallOptions pendingInstall = this.codePushPackageManager.getPendingInstall();
             long durationInBackground = (new Date().getTime() - lastPausedTimeMs) / 1000;
             if (pendingInstall != null && InstallMode.ON_NEXT_RESUME.equals(pendingInstall.installMode) && durationInBackground >= pendingInstall.minimumBackgroundDuration) {
-                navigateToLocalDeploymentIfExists();
-                this.markUpdate();
-                this.codePushPackageManager.clearPendingInstall();
+                activationFailed = !activatePending();
+                if (!activationFailed) navigateToLocalDeploymentIfExists();
             } else if (codePushReportingManager.hasFailedReport()) {
                 codePushReportingManager.reportStatus(codePushReportingManager.getAndClearFailedReport(), bridge.getWebView());
             }
+        }
+    }
+
+    private boolean activatePending() {
+        try {
+            codePushPackageManager.transition(false);
+            didUpdate = true;
+            return true;
+        } catch (Exception e) {
+            Utilities.logException(e);
+            return false;
         }
     }
 

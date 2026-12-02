@@ -1117,7 +1117,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 return;
             active.controller.abort();
             const finished = active.result.catch(() => { });
-            await CodePush$1.cancelDownload({ id: active.id });
+            await CodePush$1.cancelDownload({ id: active.id, url: this.downloadUrl });
             await finished;
         }
     }

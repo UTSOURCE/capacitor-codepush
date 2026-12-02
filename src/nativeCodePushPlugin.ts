@@ -74,7 +74,7 @@ export interface NativeCodePushPlugin {
     getNativeBuildTime(): Promise<PluginCallResponse<string>>;
     unzip(options: NativeUnzipOptions): Promise<void>;
     downloadUpdate(options: { id: string; url: string; progress: boolean }): Promise<PluginCallResponse<string>>;
-    cancelDownload(options: { id: string }): Promise<void>;
+    cancelDownload(options: { id: string; url?: string }): Promise<void>;
     sync(syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): Promise<SyncStatus>;
     addListener(eventName: "codePushStatus", listenerFunc: (info: any) => void): void;
     addListener(eventName: "codePushDownloadProgress", listenerFunc: (progress: DownloadProgress & { id: string }) => void): Promise<PluginListenerHandle>;

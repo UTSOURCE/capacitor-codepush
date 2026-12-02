@@ -7,7 +7,7 @@
         NSData* manifestData = [content dataUsingEncoding:NSUTF8StringEncoding];
         NSMutableDictionary *manifest = [NSJSONSerialization JSONObjectWithData:manifestData options:NSJSONReadingMutableContainers | NSJSONReadingMutableLeaves error:NULL];
         
-        if (manifestData) {
+        if ([manifest isKindOfClass:[NSDictionary class]]) {
             CodePushPackageMetadata* packageMetadata = [[CodePushPackageMetadata alloc] init];
             packageMetadata.deploymentKey = manifest[@"deploymentKey"];
             packageMetadata.packageDescription = manifest[@"description"];

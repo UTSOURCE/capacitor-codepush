@@ -17,6 +17,8 @@ public class CodePushPackageMetadata {
     public long packageSize;
     public String nativeBuildTime;
     public String localPath;
+    Integer activation;
+    int minimumBackgroundDuration;
 
     final static class JsonField {
         public static final String DeploymentKey = "deploymentKey";
@@ -39,6 +41,10 @@ public class CodePushPackageMetadata {
                 String content = Utilities.readFileContents(file);
                 result = new CodePushPackageMetadata();
                 JSONObject jsonObject = new JSONObject(content);
+                if (jsonObject.has(CodePushPackageManager.ACTIVATION)) {
+                    result.activation = jsonObject.getInt(CodePushPackageManager.ACTIVATION);
+                    result.minimumBackgroundDuration = jsonObject.optInt(CodePushPackageManager.MIN_BACKGROUND);
+                }
 
                 if (jsonObject.has(CodePushPackageMetadata.JsonField.DeploymentKey)) {
                     result.deploymentKey = jsonObject.getString(CodePushPackageMetadata.JsonField.DeploymentKey);
@@ -78,6 +84,7 @@ public class CodePushPackageMetadata {
             }
         } catch (Exception e) {
             Utilities.logException(e);
+            return null;
         }
 
         return result;

@@ -252,7 +252,10 @@ class CodePush implements CodePushCapacitorPlugin {
       const queryUpdate = async () => {
         try {
           const acquisitionManager = await Sdk.getAcquisitionManager(deploymentKey);
-            const localPackage = await LocalPackage.getCurrentOrDefaultPackage();
+            const pendingUpdate = await NativeAppInfo.isPendingUpdate();
+            const localPackage = pendingUpdate
+              ? await LocalPackage.getOldOrDefaultPackage()
+              : await LocalPackage.getCurrentOrDefaultPackage();
             try {
               const currentBinaryVersion = await NativeAppInfo.getApplicationVersion();
               localPackage.appVersion = currentBinaryVersion;
@@ -370,6 +373,7 @@ class CodePush implements CodePushCapacitorPlugin {
     }
 
     await this.notifyApplicationReady();
+    if (await NativeAppInfo.isPendingUpdate()) return SyncStatus.UPDATE_INSTALLED;
     statusChanged(SyncStatus.CHECKING_FOR_UPDATE);
     const remotePackage = await new Promise<IRemotePackage>((resolve, reject) => {
       this.checkForUpdate(resolve, reject, syncOptions.deploymentKey);

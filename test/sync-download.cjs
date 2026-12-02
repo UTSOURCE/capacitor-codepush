@@ -24,7 +24,7 @@ function moduleExports(file, dependencies) {
 const { SyncStatus } = moduleExports('syncStatus', {});
 const { InstallMode } = moduleExports('installMode', {});
 
-function loadSync(dialog = {}) {
+function loadSync(dialog = {}, pending = false) {
     const log = [];
     const { codePush } = moduleExports('codePush', {
         'code-push/script/acquisition-sdk': {},
@@ -38,7 +38,7 @@ function loadSync(dialog = {}) {
         } },
         './installMode': { InstallMode },
         './localPackage': {},
-        './nativeAppInfo': {},
+        './nativeAppInfo': { NativeAppInfo: { isPendingUpdate: async () => pending } },
         './nativeCodePushPlugin': {},
         './remotePackage': {},
         './sdk': {},
@@ -47,6 +47,12 @@ function loadSync(dialog = {}) {
     codePush.notifyApplicationReady = async () => {};
     return { codePush, log };
 }
+
+test('a pending deferred install survives a second sync', async () => {
+    const { codePush } = loadSync({}, true);
+    codePush.checkForUpdate = () => { throw new Error('unexpected update check'); };
+    assert.equal(await codePush.sync(), SyncStatus.UPDATE_INSTALLED);
+});
 
 test('sync isolates a throwing status callback and rejects overlapping sync calls', async () => {
     const { codePush, log } = loadSync();

@@ -64,6 +64,7 @@ export interface NativeCodePushPlugin {
     }): Promise<PluginCallResponse<string>>;
     cancelDownload(options: {
         id: string;
+        url?: string;
     }): Promise<void>;
     sync(syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): Promise<SyncStatus>;
     addListener(eventName: "codePushStatus", listenerFunc: (info: any) => void): void;
