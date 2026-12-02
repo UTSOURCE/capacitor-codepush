@@ -10,7 +10,7 @@ const source = ts.transpileModule(
     { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2017 } }
 ).outputText;
 
-function load(preflightError, computedHash = 'expected-content') {
+function load(preflightError, computedHash = 'expected-content', nativeError) {
     const effects = [];
     const exports = {};
     const dependencies = {
@@ -19,14 +19,19 @@ function load(preflightError, computedHash = 'expected-content') {
         './codePushUtil': { CodePushUtil: {
             logMessage() {},
             copyUnassignedMembers() {},
+            createOperationId: () => 'test-install',
             invokeErrorCallback: (error, callback) => callback(error)
         } },
         './fileUtil': { FileUtil: {
             cleanDataDirectory: async () => 'unzipped',
+            deleteDataDirectory: async () => { effects.push('cleanup'); },
             fileExists: async () => false
         } },
         './installMode': { InstallMode: { IMMEDIATE: 0, ON_NEXT_RESTART: 1 } },
-        './nativeAppInfo': { NativeAppInfo: { isPendingUpdate: async () => false } },
+        './nativeAppInfo': { NativeAppInfo: {
+            getApplicationBuildTime: async () => 'test-build',
+            getApplicationVersion: async () => '1.0.0'
+        } },
         './nativeCodePushPlugin': { CodePush: {
             unzip: async () => {},
             getPublicKey: async () => ({ value: null }),
@@ -35,7 +40,11 @@ function load(preflightError, computedHash = 'expected-content') {
                 effects.push('preflight');
                 if (preflightError) throw preflightError;
             },
-            install: async () => { effects.push('install'); }
+            install: async options => {
+                assert.equal(JSON.parse(options.packageMetadata).localPath, options.startLocation);
+                effects.push('install');
+                if (nativeError) throw nativeError;
+            }
         } },
         './package': { Package: class {} },
         './sdk': { Sdk: { reportStatusDeploy: () => { effects.push('failed-report'); } } }
@@ -49,11 +58,8 @@ function load(preflightError, computedHash = 'expected-content') {
     });
     const { LocalPackage } = exports;
     LocalPackage.handleDeployment = async () => ({ deployDir: 'target', isDiffUpdate: false });
-    LocalPackage.getCurrentOrDefaultPackage = async () => ({});
-    LocalPackage.backupPackageInformationFile = async () => { effects.push('backup'); };
     const verifyPackage = LocalPackage.prototype.verifyPackage;
     LocalPackage.prototype.verifyPackage = async () => {};
-    LocalPackage.prototype.writeNewPackageMetadata = async () => { effects.push('metadata'); };
     const pkg = new LocalPackage();
     pkg.packageHash = 'expected-content';
     return { pkg, effects, verifyPackage };
@@ -63,13 +69,22 @@ test('a missing entry point preserves stable metadata and prevents native instal
     const error = new Error('Could not find start page in package.');
     const { pkg, effects } = load(error);
     await assert.rejects(pkg.install({ installMode: 0 }), error);
-    assert.deepEqual(effects, ['preflight', 'failed-report']);
+    assert.deepEqual(effects, ['preflight', 'cleanup', 'failed-report']);
 });
 
-test('a valid package passes preflight before backup, metadata replacement and installation', async () => {
+test('a valid package passes preflight before the native metadata commit', async () => {
     const { pkg, effects } = load();
     assert.equal(await pkg.install({ installMode: 0 }), 0);
-    assert.deepEqual(effects, ['preflight', 'backup', 'metadata', 'install']);
+    assert.deepEqual(effects, ['preflight', 'install']);
+});
+
+test('immediate installation rejects and cleans the candidate when the native commit fails', async () => {
+    const error = new Error('Could not back up update metadata.');
+    const { pkg, effects } = load(undefined, undefined, error);
+    await assert.rejects(pkg.install({ installMode: 0 }), error);
+    await assert.rejects(pkg.install({ installMode: 0 }), error);
+    assert.deepEqual(effects, ['preflight', 'install', 'cleanup', 'failed-report',
+        'preflight', 'install', 'cleanup', 'failed-report']);
 });
 
 test('an unsigned full package with missing or changed content fails integrity verification', async () => {

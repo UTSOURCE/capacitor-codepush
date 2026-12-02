@@ -141,8 +141,7 @@ declare class CodePush implements CodePushCapacitorPlugin {
      *
      * A helper function for the sync function. It does not check if another sync is ongoing.
      *
-     * @param syncCallback Optional callback to be called with the status of the sync operation.
-     *                     The callback will be called only once, and the possible statuses are defined by the SyncStatus enum.
+     * @param statusChanged Reports intermediate sync statuses.
      * @param syncOptions Optional SyncOptions parameter configuring the behavior of the sync operation.
      * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
      *

@@ -26,7 +26,19 @@
 #error "Unable to import generated Swift header for ZipHelper."
 #endif
 
-@interface CodePushPlugin () <UIScrollViewDelegate>
+@interface CodePushDownload : NSObject
+@property(nonatomic, strong) CAPPluginCall *call;
+@property(nonatomic, strong) NSURL *archive;
+@property(nonatomic, strong) NSURLSessionDownloadTask *task;
+@property(nonatomic, strong) NSError *writeError;
+@property(nonatomic, assign) BOOL progress;
+@property(nonatomic, assign) NSTimeInterval lastProgress;
+@end
+
+@implementation CodePushDownload
+@end
+
+@interface CodePushPlugin () <UIScrollViewDelegate, NSURLSessionDownloadDelegate>
 
 @property(readwrite, assign, nonatomic) NSString *getServerURL;
 @property(readwrite, assign, nonatomic) NSString *getDeploymentKey;
@@ -42,8 +54,11 @@
 @property(readwrite, assign, nonatomic) NSString *getPackageHash;
 @property(nonatomic, readwrite) NSString *decodeSignature;
 @property(readwrite, assign, nonatomic) NSString *getPublicKey;
+@property(nonatomic, strong) NSURLSession *downloadSession;
+@property(nonatomic, strong) NSMutableDictionary<NSString *, CodePushDownload *> *downloads;
 
 - (void)setServerBasePath:(NSString *)serverPath;
+- (NSURL *)downloadArchive:(NSString *)identifier;
 
 @end
 
@@ -177,6 +192,7 @@ StatusReport *rollbackStatusReport = nil;
 }
 
 - (void)notifyApplicationReady:(CAPPluginCall *)call {
+  BOOL awaitingConfirmation = [CodePushPackageManager installNeedsConfirmation];
   if ([CodePushPackageManager isBinaryFirstRun]) {
     // Report first run of a binary version app
     [CodePushPackageManager markBinaryFirstRunFlag];
@@ -189,7 +205,7 @@ StatusReport *rollbackStatusReport = nil;
                             andDeploymentKey:deploymentKey];
     [CodePushReportingManager reportStatus:statusReport
                                withWebView:self.webView];
-  } else if ([CodePushPackageManager installNeedsConfirmation]) {
+  } else if (awaitingConfirmation) {
     // Report CodePush update installation that has not been confirmed yet
     CodePushPackageMetadata *currentMetadata =
         [CodePushPackageManager getCurrentPackageMetadata];
@@ -213,8 +229,10 @@ StatusReport *rollbackStatusReport = nil;
   }
 
   // Mark the update as confirmed and not requiring a rollback
-  [CodePushPackageManager clearInstallNeedsConfirmation];
-  [CodePushPackageManager cleanOldPackage];
+  if (awaitingConfirmation) {
+    [CodePushPackageManager clearInstallNeedsConfirmation];
+    [CodePushPackageManager cleanOldPackage];
+  }
   [call resolve];
 }
 
@@ -246,22 +264,160 @@ StatusReport *rollbackStatusReport = nil;
   [options setInstallMode:[installMode intValue]];
   [options setMinimumBackgroundDuration:[minimumBackgroundDuration intValue]];
 
-  if ([options installMode] == IMMEDIATE) {
-    if (nil == location) {
-      [call reject:@"Cannot read the start URL":nil:nil:@{}];
-    } else {
-      bool applied = [self loadPackage:location];
-      if (applied) {
-        [self markUpdate];
-        [call resolve];
-      } else {
-        [call reject:@"An error happened during package install.":nil:nil:@{}];
+  BOOL immediate = options.installMode == IMMEDIATE;
+  NSURL *startPage = location ? [self getStartPageURLForLocalPackage:location] : nil;
+  if (!startPage || (immediate && ![self.bridge.viewController isKindOfClass:[CAPBridgeViewController class]])) {
+    [call reject:@"Could not find the package start page or WebView." :nil :nil :@{}];
+    return;
+  }
+
+  NSString *metadata = [call.options objectForKey:@"packageMetadata"];
+  if (metadata) {
+    if ([CodePushPackageManager installNeedsConfirmation]) {
+      [call reject:@"The running update must be confirmed before installing another update." :nil :nil :@{}];
+      return;
+    }
+    NSURL *documents = [[[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask] firstObject];
+    NSURL *current = [documents URLByAppendingPathComponent:@"codepush/currentPackage.json"];
+    NSError *error;
+    if (![CodePushPackageManager getPendingInstall] && [[NSFileManager defaultManager] fileExistsAtPath:current.path]) {
+      NSURL *backup = [documents URLByAppendingPathComponent:@"codepush/oldPackage.json"];
+      NSData *previous = [NSData dataWithContentsOfURL:current options:0 error:&error];
+      if (!previous || ![previous writeToURL:backup options:NSDataWritingAtomic error:&error]) {
+        [call reject:@"Could not back up update metadata." :nil :error :@{}];
+        return;
       }
     }
+    if (![[metadata dataUsingEncoding:NSUTF8StringEncoding] writeToURL:current options:NSDataWritingAtomic error:&error]) {
+      [call reject:@"Could not write update metadata." :nil :error :@{}];
+      return;
+    }
+  }
+
+  if (immediate) {
+    [CodePushPackageManager clearPendingInstall];
+    [self markUpdate];
   } else {
     /* install on restart or on resume */
     [CodePushPackageManager savePendingInstall:options];
-    [call resolve];
+  }
+
+  NSURL *archive = [self downloadArchive:[call.options objectForKey:@"downloadId"]];
+  if (archive) [[NSFileManager defaultManager] removeItemAtURL:archive error:nil];
+  [call resolve];
+  if (immediate) [self setServerBasePath:startPage.path];
+}
+
+- (NSURL *)downloadArchive:(NSString *)identifier {
+  if (![identifier isKindOfClass:[NSString class]] || identifier.length != 32 ||
+      [identifier rangeOfCharacterFromSet:[[NSCharacterSet characterSetWithCharactersInString:@"0123456789abcdef"] invertedSet]].location != NSNotFound) {
+    return nil;
+  }
+  NSURL *cache = [[[NSFileManager defaultManager] URLsForDirectory:NSCachesDirectory inDomains:NSUserDomainMask] firstObject];
+  NSURL *folder = [cache URLByAppendingPathComponent:@"codepush" isDirectory:YES];
+  return [folder URLByAppendingPathComponent:[identifier stringByAppendingString:@".zip"]];
+}
+
+- (void)downloadUpdate:(CAPPluginCall *)call {
+  NSString *identifier = [call.options objectForKey:@"id"];
+  NSURL *archive = [self downloadArchive:identifier];
+  NSString *address = [call.options objectForKey:@"url"];
+  NSURL *url = [address isKindOfClass:[NSString class]] ? [NSURL URLWithString:address] : nil;
+  if (!archive || !url.host || !([url.scheme isEqualToString:@"https"] || [url.scheme isEqualToString:@"http"])) {
+    [call reject:@"Invalid update download request." :nil :nil :@{}];
+    return;
+  }
+
+  NSError *error;
+  if (![[NSFileManager defaultManager] createDirectoryAtURL:[archive URLByDeletingLastPathComponent]
+                                 withIntermediateDirectories:YES attributes:nil error:&error]) {
+    [call reject:@"Could not create update download directory." :nil :error :@{}];
+    return;
+  }
+
+  @synchronized (self) {
+    if (self.downloads[identifier]) {
+      [call reject:@"This update is already downloading." :nil :nil :@{}];
+      return;
+    }
+    if (!self.downloadSession) {
+      self.downloads = [NSMutableDictionary dictionary];
+      NSURLSessionConfiguration *configuration = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+      configuration.timeoutIntervalForRequest = 60;
+      configuration.timeoutIntervalForResource = 300;
+      self.downloadSession = [NSURLSession sessionWithConfiguration:configuration delegate:self delegateQueue:nil];
+    }
+    CodePushDownload *download = [[CodePushDownload alloc] init];
+    download.call = call;
+    download.archive = archive;
+    download.progress = [[call.options objectForKey:@"progress"] boolValue];
+    download.task = [self.downloadSession downloadTaskWithURL:url];
+    download.task.taskDescription = identifier;
+    self.downloads[identifier] = download;
+    [download.task resume];
+  }
+}
+
+- (void)cancelDownload:(CAPPluginCall *)call {
+  NSString *identifier = [call.options objectForKey:@"id"];
+  @synchronized (self) {
+    if (identifier) [self.downloads[identifier].task cancel];
+  }
+  [call resolve];
+}
+
+- (CodePushDownload *)downloadForTask:(NSURLSessionTask *)task {
+  @synchronized (self) {
+    return self.downloads[task.taskDescription];
+  }
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+      didWriteData:(int64_t)bytesWritten totalBytesWritten:(int64_t)received
+      totalBytesExpectedToWrite:(int64_t)total {
+  CodePushDownload *download = [self downloadForTask:task];
+  if (!download.progress) return;
+  NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+  if (now - download.lastProgress < 0.1 && received != total) return;
+  download.lastProgress = now;
+  [self notifyListeners:@"codePushDownloadProgress" data:@{
+    @"id": task.taskDescription, @"receivedBytes": @(received), @"totalBytes": @(MAX(0, total))
+  }];
+}
+
+- (void)URLSession:(NSURLSession *)session downloadTask:(NSURLSessionDownloadTask *)task
+      didFinishDownloadingToURL:(NSURL *)location {
+  CodePushDownload *download = [self downloadForTask:task];
+  if (!download) return;
+  NSInteger status = [(NSHTTPURLResponse *)task.response statusCode];
+  if (status < 200 || status >= 300) {
+    download.writeError = [NSError errorWithDomain:@"CodePushDownload" code:status userInfo:@{
+      NSLocalizedDescriptionKey: [NSString stringWithFormat:@"HTTP %ld", (long)status]
+    }];
+    return;
+  }
+  NSError *error;
+  if (![[NSFileManager defaultManager] moveItemAtURL:location toURL:download.archive error:&error]) {
+    download.writeError = error;
+  }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+  CodePushDownload *download;
+  @synchronized (self) {
+    download = self.downloads[task.taskDescription];
+    [self.downloads removeObjectForKey:task.taskDescription];
+    if (self.downloads.count == 0) {
+      [self.downloadSession finishTasksAndInvalidate];
+      self.downloadSession = nil;
+    }
+  }
+  NSError *failure = error ?: download.writeError;
+  if (failure) {
+    [[NSFileManager defaultManager] removeItemAtURL:download.archive error:nil];
+    [download.call reject:@"Update download failed." :nil :failure :@{}];
+  } else {
+    [download.call resolve:@{@"value": download.archive.absoluteString}];
   }
 }
 

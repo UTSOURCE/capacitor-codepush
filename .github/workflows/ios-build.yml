@@ -16,10 +16,10 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Check update reporting and install preflight
+      - name: Check update reporting, installation and synchronization
         run: |
           npm install --prefix "$RUNNER_TEMP/report-tests" --ignore-scripts --no-package-lock typescript@~6.0.3 code-push@4.2.3
-          NODE_PATH="$RUNNER_TEMP/report-tests/node_modules" node --test test/download-report.cjs test/install-preflight.cjs
+          NODE_PATH="$RUNNER_TEMP/report-tests/node_modules" node --test test/*.cjs
       - name: Check native manifest hashes against the publisher format
         run: bash test/ios-manifest-hash.sh
       - name: Install the packaged plugin in a Capacitor 9 app

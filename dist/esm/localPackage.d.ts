@@ -18,10 +18,12 @@ export declare class LocalPackage extends Package implements ILocalPackage {
     static OldPackageInfoFile: string;
     private static DiffManifestFile;
     private static DefaultInstallOptions;
+    private static installing;
     /**
      * The local storage path where this package is located.
      */
     localPath: string;
+    downloadId?: string;
     /**
      * Indicates if the current application run is the first one after the package was applied.
      */
@@ -39,9 +41,8 @@ export declare class LocalPackage extends Package implements ILocalPackage {
     private getSignatureFromUpdate;
     private verifyHash;
     private verifySignature;
-    private finishInstall;
     private static handleDeployment;
-    private writeNewPackageMetadata;
+    private createPackageMetadata;
     private static handleCleanDeployment;
     private static copyCurrentPackage;
     private static handleDiffDeployment;

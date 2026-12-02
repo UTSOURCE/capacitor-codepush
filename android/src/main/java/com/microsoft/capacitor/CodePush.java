@@ -18,14 +18,23 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 import java.io.File;
+import java.io.FileOutputStream;
+import java.io.IOException;
 import java.net.MalformedURLException;
 import java.net.URI;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
 import java.security.KeyFactory;
 import java.security.PublicKey;
 import java.security.interfaces.RSAPublicKey;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Date;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 
 /**
  * Native Android CodePush Capacitor Plugin.
@@ -39,6 +48,8 @@ public class CodePush extends Plugin {
     private static final String WWW_ASSET_PATH_PREFIX = "file:///android_asset/public/";
     private static final String NEW_LINE = System.getProperty("line.separator");
     private static boolean ShouldClearHistoryOnLoad = false;
+    private static final ExecutorService downloadExecutor = Executors.newCachedThreadPool();
+    private final Map<String, UpdateDownload> downloads = new ConcurrentHashMap<>();
     private CodePushPackageManager codePushPackageManager;
     private CodePushReportingManager codePushReportingManager;
     private StatusReport rollbackStatusReport;
@@ -243,6 +254,7 @@ public class CodePush extends Plugin {
 
     @PluginMethod()
     public void notifyApplicationReady(PluginCall call) {
+        boolean awaitingConfirmation = this.codePushPackageManager.installNeedsConfirmation();
         if (this.codePushPackageManager.isBinaryFirstRun()) {
             // Report first run of a binary version app
             this.codePushPackageManager.saveBinaryFirstRunFlag();
@@ -253,7 +265,7 @@ public class CodePush extends Plugin {
                 // Should not happen unless the appVersion is not specified, in which case we can't report anything anyway.
                 e.printStackTrace();
             }
-        } else if (this.codePushPackageManager.installNeedsConfirmation()) {
+        } else if (awaitingConfirmation) {
             // Report CodePush update installation that has not been confirmed yet
             CodePushPackageMetadata currentMetadata = this.codePushPackageManager.getCurrentPackageMetadata();
             codePushReportingManager.reportStatus(new StatusReport(ReportingStatus.UPDATE_CONFIRMED, currentMetadata.label, currentMetadata.appVersion, currentMetadata.deploymentKey), bridge.getWebView());
@@ -267,8 +279,10 @@ public class CodePush extends Plugin {
         }
 
         // Mark the update as confirmed and not requiring a rollback
-        this.codePushPackageManager.clearInstallNeedsConfirmation();
-        this.cleanOldPackageSilently();
+        if (awaitingConfirmation) {
+            this.codePushPackageManager.clearInstallNeedsConfirmation();
+            this.cleanOldPackageSilently();
+        }
         call.resolve();
     }
 
@@ -311,27 +325,117 @@ public class CodePush extends Plugin {
         try {
             final String startLocation = call.getString("startLocation");
             final InstallMode installMode = InstallMode.fromValue(call.getInt("installMode"));
-            final int minimumBackgroundDuration = call.getInt("minimumBackgroundDuration");
+            final int minimumBackgroundDuration = call.getInt("minimumBackgroundDuration", 0);
 
             File startPage = this.getStartPageForPackage(startLocation);
-            if (startPage != null) {
-                /* start page file exists */
-                /* navigate to the start page */
-                if (InstallMode.IMMEDIATE.equals(installMode)) {
-                    bridge.setServerBasePath(getBasePathForPackage(startLocation));
-                    markUpdate();
-                } else {
-                    InstallOptions pendingInstall = new InstallOptions(installMode, minimumBackgroundDuration);
-                    this.codePushPackageManager.savePendingInstall(pendingInstall);
-                }
-
-                call.resolve();
-            } else {
-                call.reject("Could not find the package start page.");
+            if (startPage == null || installMode == null || bridge.getWebView() == null) {
+                call.reject("Could not find the package start page or install mode.");
+                return;
             }
+
+            boolean immediate = InstallMode.IMMEDIATE.equals(installMode);
+            String metadata = call.getString("packageMetadata");
+            if (metadata != null) {
+                if (this.codePushPackageManager.installNeedsConfirmation()) {
+                    call.reject("The running update must be confirmed before installing another update.");
+                    return;
+                }
+                File current = new File(getContext().getFilesDir() + CodePushPackageManager.CODEPUSH_CURRENT_PACKAGE_PATH);
+                if (this.codePushPackageManager.getPendingInstall() == null && current.exists()) {
+                    File backup = new File(getContext().getFilesDir() + CodePushPackageManager.CODEPUSH_OLD_PACKAGE_PATH);
+                    writePackageMetadata(backup, Files.readAllBytes(current.toPath()));
+                }
+                writePackageMetadata(current, metadata.getBytes(StandardCharsets.UTF_8));
+            }
+            if (immediate) {
+                this.codePushPackageManager.clearPendingInstall();
+                markUpdate();
+            } else {
+                InstallOptions pendingInstall = new InstallOptions(installMode, minimumBackgroundDuration);
+                this.codePushPackageManager.savePendingInstall(pendingInstall);
+            }
+
+            File archive = getDownloadArchive(call.getString("downloadId"));
+            if (archive != null) archive.delete();
+            call.resolve();
+            if (immediate) bridge.setServerBasePath(getBasePathForPackage(startLocation));
         } catch (Exception e) {
             call.reject("Could not read webview URL: " + e.getMessage());
         }
+    }
+
+    private void writePackageMetadata(File target, byte[] metadata) throws IOException {
+        File staging = File.createTempFile("codepush-", ".tmp", target.getParentFile());
+        try {
+            try (FileOutputStream output = new FileOutputStream(staging)) {
+                output.write(metadata);
+                output.getFD().sync();
+            }
+            Files.move(staging.toPath(), target.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } finally {
+            staging.delete();
+        }
+    }
+
+    private File getDownloadArchive(String id) {
+        if (id == null || !id.matches("[0-9a-f]{32}")) return null;
+        return new File(getContext().getCacheDir(), "codepush/" + id + ".zip");
+    }
+
+    @PluginMethod()
+    public void downloadUpdate(PluginCall call) {
+        String id = call.getString("id");
+        File archive = getDownloadArchive(id);
+        String address = call.getString("url");
+        URL url;
+        try {
+            url = new URL(address);
+        } catch (MalformedURLException e) {
+            call.reject("Invalid update download URL.");
+            return;
+        }
+        if (archive == null || url.getHost().isEmpty() || !("https".equals(url.getProtocol()) || "http".equals(url.getProtocol()))) {
+            call.reject("Invalid update download request.");
+            return;
+        }
+
+        UpdateDownload download = new UpdateDownload();
+        if (downloads.putIfAbsent(id, download) != null) {
+            call.reject("This update is already downloading.");
+            return;
+        }
+        UpdateDownload.Progress progress = call.getBoolean("progress", false) ? (received, total) ->
+            bridge.execute(() -> notifyListeners("codePushDownloadProgress",
+                new JSObject().put("id", id).put("receivedBytes", received).put("totalBytes", total))) : null;
+        downloadExecutor.execute(() -> {
+            try {
+                File directory = archive.getParentFile();
+                if (!directory.mkdirs() && !directory.isDirectory()) throw new IOException("Could not create update download directory.");
+                download.download(url, archive, progress);
+            } catch (IOException | RuntimeException e) {
+                downloads.remove(id, download);
+                call.reject("Update download failed. " + e.getMessage());
+                return;
+            }
+            downloads.remove(id, download);
+            call.resolve(jsObjectValue(archive.toURI().toString()));
+        });
+    }
+
+    @PluginMethod()
+    public void cancelDownload(PluginCall call) {
+        String id = call.getString("id");
+        UpdateDownload download = id == null ? null : downloads.get(id);
+        if (download != null) downloadExecutor.execute(download::cancel);
+        call.resolve();
+    }
+
+    @Override
+    protected void handleOnDestroy() {
+        for (UpdateDownload download : downloads.values()) {
+            downloadExecutor.execute(download::cancel);
+        }
+        super.handleOnDestroy();
     }
 
     @PluginMethod()

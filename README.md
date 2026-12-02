@@ -4,20 +4,22 @@
 
 `@utsource/capacitor-codepush` 让 Android 和 iOS 上的 Capacitor 应用从自建 CodePush 服务获取 HTML、CSS、JavaScript 和静态资源更新。修改原生插件、权限或原生配置后，需要重新构建并分发原生应用。
 
+支持 Capacitor 8.x 和 9.x。插件通过公共 npm 仓库发布。
+
 ## 安装
 
 在已有的 Capacitor 项目根目录中，按 `@capacitor/core` 主版本选择下面一条命令。Device、Dialog 和 Filesystem 是插件使用的原生依赖，需随宿主应用一起安装。
 
-**Capacitor 9**
+**Capacitor 9.x**
 
 ```sh
-npm install github:UTSOURCE/capacitor-codepush#9.0.2 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
+npm install @utsource/capacitor-codepush@9 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
 ```
 
-**Capacitor 8**
+**Capacitor 8.x**
 
 ```sh
-npm install @utsource/capacitor-codepush@8.0.1 @capacitor/device@8 @capacitor/dialog@8 @capacitor/filesystem@8
+npm install @utsource/capacitor-codepush@cap8 @capacitor/device@8 @capacitor/dialog@8 @capacitor/filesystem@8
 ```
 
 从旧 Git 依赖迁移时，先运行 `npm uninstall cap-codepush`，再执行对应的安装命令，并把业务代码的导入路径改为 `@utsource/capacitor-codepush`。旧项目仍可使用原包：Capacitor 7 对应 `cap-codepush@7`，6 对应 `@3`，5 对应 `@2`，4 对应 `@1`。
@@ -58,7 +60,6 @@ import { codePush, InstallMode } from '@utsource/capacitor-codepush';
 export async function checkForUpdates(): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
 
-  await codePush.notifyApplicationReady();
   await codePush.sync({
     updateDialog: false,
     installMode: InstallMode.ON_NEXT_RESTART,
@@ -67,7 +68,7 @@ export async function checkForUpdates(): Promise<void> {
 }
 ```
 
-`notifyApplicationReady()` 确认当前更新已正常启动。如果新包首次启动时没有确认，下次启动可回滚。示例中的普通更新在下次重启生效，强制更新安装后立即重载。需要在后台恢复时再次检查的应用，应复用同一入口，避免同时调用多次 `sync()`。
+`sync()` 会调用 `notifyApplicationReady()` 确认当前更新已正常启动。如果新包首次启动时没有确认，下次启动可回滚。示例中的普通更新在下次重启生效，强制更新安装后立即重载。需要在后台恢复时再次检查的应用，应复用同一入口，避免同时调用多次 `sync()`。
 
 ## 发布到 Staging
 

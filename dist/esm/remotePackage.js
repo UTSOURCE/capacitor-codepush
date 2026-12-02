@@ -4,87 +4,89 @@ import { NativeAppInfo } from "./nativeAppInfo";
 import { Package } from "./package";
 import { Sdk } from "./sdk";
 import { Directory, Filesystem } from "@capacitor/filesystem";
-import { FileUtil } from "./fileUtil";
+import { CodePush as NativeCodePush } from "./nativeCodePushPlugin";
 /**
  * Defines a remote package, which represents an update package available for download.
  */
 export class RemotePackage extends Package {
-    constructor() {
-        super(...arguments);
-        this.isDownloading = false;
-    }
     /**
      * Downloads the package update from the CodePush service.
-     * TODO: implement download progress
      *
      * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
      */
     async download(downloadProgress) {
+        if (this.activeDownload)
+            throw new Error("This update is already downloading.");
+        const id = CodePushUtil.createOperationId();
+        const controller = new AbortController();
+        const result = this.downloadPackage(id, controller.signal, downloadProgress);
+        this.activeDownload = { id, controller, result };
+        try {
+            return await result;
+        }
+        finally {
+            this.activeDownload = undefined;
+        }
+    }
+    async downloadPackage(id, signal, downloadProgress) {
         CodePushUtil.logMessage("Downloading update");
         if (!this.downloadUrl) {
-            CodePushUtil.throwError(new Error("The remote package does not contain a download URL."));
+            throw new Error("The remote package does not contain a download URL.");
         }
-        this.isDownloading = true;
-        const file = LocalPackage.DownloadDir + "/" + LocalPackage.PackageUpdateFileName;
-        const fullPath = await FileUtil.getUri(Directory.Data, file);
         let progressHandle;
+        let fullPath;
         try {
-            // create directory if not exists
-            if (!(await FileUtil.directoryExists(Directory.Data, LocalPackage.DownloadDir))) {
-                await Filesystem.mkdir({
-                    path: LocalPackage.DownloadDir,
-                    directory: Directory.Data,
-                    recursive: true,
-                });
-            }
-            // 原生层流式下载到磁盘：整包不再一次性读进 JS 内存（旧实现用 blob 会把
-            // ~10MB 包全部载入 WebView 内存，低端机有 OOM 风险），同时绕开 CORS。
-            // progress 事件由原生按 chunk 上报（Android/iOS 100ms 节流）。
             if (downloadProgress) {
-                progressHandle = await Filesystem.addListener("progress", (p) => {
-                    if (p.url !== this.downloadUrl)
+                progressHandle = await NativeCodePush.addListener("codePushDownloadProgress", (progress) => {
+                    if (progress.id !== id || signal.aborted)
                         return;
                     try {
-                        downloadProgress({ totalBytes: p.contentLength, receivedBytes: p.bytes });
+                        downloadProgress({ totalBytes: progress.totalBytes, receivedBytes: progress.receivedBytes });
                     }
                     catch (_) { /* consumer callback must not break the download */ }
                 });
             }
             const MAX_ATTEMPTS = 3;
-            let lastError;
             for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                signal.throwIfAborted();
                 try {
-                    // 每次重试前删除残留的半截文件，避免续写到损坏包
-                    if (await FileUtil.fileExists(Directory.Data, file)) {
-                        await Filesystem.deleteFile({ directory: Directory.Data, path: file });
-                    }
-                    await Filesystem.downloadFile({
-                        url: this.downloadUrl,
-                        path: file,
-                        directory: Directory.Data,
-                        recursive: true,
-                        progress: !!downloadProgress,
-                    });
-                    lastError = undefined;
+                    const result = await NativeCodePush.downloadUpdate({ id, url: this.downloadUrl, progress: !!downloadProgress });
+                    fullPath = result.value;
                     break;
                 }
                 catch (e) {
-                    lastError = e;
+                    signal.throwIfAborted();
                     CodePushUtil.logMessage(`Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)));
-                    if (attempt < MAX_ATTEMPTS) {
-                        await new Promise((resolve) => setTimeout(resolve, attempt * 500));
-                    }
+                    if (attempt === MAX_ATTEMPTS)
+                        throw e;
+                    await new Promise((resolve) => setTimeout(resolve, attempt * 500));
                 }
             }
-            if (lastError) {
-                throw lastError;
-            }
+            signal.throwIfAborted();
+            const installFailed = await NativeAppInfo.isFailedUpdate(this.packageHash);
+            signal.throwIfAborted();
+            const localPackage = new LocalPackage();
+            localPackage.deploymentKey = this.deploymentKey;
+            localPackage.description = this.description;
+            localPackage.label = this.label;
+            localPackage.appVersion = this.appVersion;
+            localPackage.isMandatory = this.isMandatory;
+            localPackage.packageHash = this.packageHash;
+            localPackage.isFirstRun = false;
+            localPackage.failedInstall = installFailed;
+            localPackage.localPath = fullPath;
+            CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
+            localPackage.downloadId = id;
+            await Sdk.queueDownloadReport(localPackage);
+            signal.throwIfAborted();
+            return localPackage;
         }
-        catch (e) {
-            // 修复旧代码的运算符优先级 bug：
-            //   "..." + (e && e.message) ? e.message : ""   -> 恒为 truthy，永远取前者
-            const message = (e && e.message) || String(e || "unknown error");
-            CodePushUtil.throwError(new Error("An error occured while downloading the package. " + message));
+        catch (error) {
+            if (fullPath) {
+                await Filesystem.deleteFile({ directory: Directory.Cache, path: "codepush/" + id + ".zip" }).catch(() => { });
+            }
+            signal.throwIfAborted();
+            throw new Error("An error occurred while downloading the package. " + CodePushUtil.getErrorMessage(error));
         }
         finally {
             if (progressHandle) {
@@ -93,32 +95,19 @@ export class RemotePackage extends Package {
                 }
                 catch (_) { /* ignore */ }
             }
-            this.isDownloading = false;
         }
-        const installFailed = await NativeAppInfo.isFailedUpdate(this.packageHash);
-        const localPackage = new LocalPackage();
-        localPackage.deploymentKey = this.deploymentKey;
-        localPackage.description = this.description;
-        localPackage.label = this.label;
-        localPackage.appVersion = this.appVersion;
-        localPackage.isMandatory = this.isMandatory;
-        localPackage.packageHash = this.packageHash;
-        localPackage.isFirstRun = false;
-        localPackage.failedInstall = installFailed;
-        localPackage.localPath = fullPath;
-        CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
-        await Sdk.queueDownloadReport(localPackage);
-        return localPackage;
     }
     /**
      * Aborts the current download session, previously started with download().
      */
     async abortDownload() {
-        // TODO: implement download abort
-        return new Promise((resolve) => {
-            this.isDownloading = false;
-            resolve();
-        });
+        const active = this.activeDownload;
+        if (!active)
+            return;
+        active.controller.abort();
+        const finished = active.result.catch(() => { });
+        await NativeCodePush.cancelDownload({ id: active.id });
+        await finished;
     }
 }
 //# sourceMappingURL=remotePackage.js.map

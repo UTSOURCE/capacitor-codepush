@@ -7,6 +7,7 @@ export declare class CodePushUtil {
      * Tag used for logging to the console.
      */
     private static TAG;
+    static createOperationId(): string;
     /**
      * Performs a copy of all members of fromParameter to toParameter, with the condition that they are unassigned or null in toParameter.
      */

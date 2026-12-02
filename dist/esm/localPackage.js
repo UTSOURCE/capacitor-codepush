@@ -21,51 +21,54 @@ export class LocalPackage extends Package {
      * @param installOptions Optional parameter used for customizing the installation behavior.
      */
     async install(installOptions) {
-        return new Promise(async (resolve, reject) => {
+        if (LocalPackage.installing)
+            throw new Error("A CodePush installation is already in progress.");
+        LocalPackage.installing = true;
+        let candidate;
+        const archive = this.downloadId;
+        try {
+            CodePushUtil.logMessage("Installing update");
+            const options = Object.assign({}, installOptions);
+            CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), options);
+            const unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
             try {
-                CodePushUtil.logMessage("Installing update");
-                if (!installOptions) {
-                    installOptions = LocalPackage.getDefaultInstallOptions();
-                }
-                else {
-                    CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), installOptions);
-                }
-                var installError = (error) => {
-                    CodePushUtil.invokeErrorCallback(error, reject);
-                    Sdk.reportStatusDeploy(this, AcquisitionStatus.DeploymentFailed, this.deploymentKey);
-                };
-                let unzipDir;
-                try {
-                    unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
-                }
-                catch (error) {
-                    installError(error);
-                    return;
-                }
-                try {
-                    await NativeCodePush.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
-                }
-                catch (unzipError) {
-                    installError(new Error("Could not unzip package" + CodePushUtil.getErrorMessage(unzipError)));
-                    return;
-                }
-                try {
-                    const newPackageLocation = LocalPackage.VersionsDir + "/" + this.packageHash;
-                    const deploymentResult = await LocalPackage.handleDeployment(newPackageLocation);
-                    await this.verifyPackage(deploymentResult);
-                    // Validate the entry point before replacing the stable package metadata.
-                    await NativeCodePush.preInstall({ startLocation: deploymentResult.deployDir });
-                    this.localPath = deploymentResult.deployDir;
-                    this.finishInstall(deploymentResult.deployDir, installOptions, resolve, installError);
-                }
-                catch (error) {
-                    installError(error);
-                }
+                await NativeCodePush.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
             }
-            catch (e) {
-                installError && installError(new Error("An error occured while installing the package. " + CodePushUtil.getErrorMessage(e)));
+            catch (error) {
+                throw new Error("Could not unzip package: " + CodePushUtil.getErrorMessage(error));
             }
-        });
+            candidate = LocalPackage.VersionsDir + "/" + CodePushUtil.createOperationId();
+            const deploymentResult = await LocalPackage.handleDeployment(candidate);
+            await this.verifyPackage(deploymentResult);
+            const startLocation = deploymentResult.deployDir;
+            await NativeCodePush.preInstall({ startLocation });
+            const packageMetadata = await this.createPackageMetadata(startLocation);
+            const installMode = this.isMandatory ? options.mandatoryInstallMode : options.installMode;
+            await NativeCodePush.install({
+                startLocation,
+                installMode,
+                minimumBackgroundDuration: options.minimumBackgroundDuration,
+                packageMetadata: JSON.stringify(packageMetadata),
+                downloadId: archive,
+            });
+            this.downloadId = undefined;
+            this.localPath = startLocation;
+            CodePushUtil.logMessage("Install succeeded.");
+            return installMode;
+        }
+        catch (error) {
+            if (candidate)
+                await FileUtil.deleteDataDirectory(candidate).catch(() => { });
+            if (archive) {
+                await Filesystem.deleteFile({ directory: Directory.Cache, path: "codepush/" + archive + ".zip" }).catch(() => { });
+                this.downloadId = undefined;
+            }
+            Sdk.reportStatusDeploy(this, AcquisitionStatus.DeploymentFailed, this.deploymentKey);
+            throw error;
+        }
+        finally {
+            LocalPackage.installing = false;
+        }
     }
     verifyPackage(deploymentResult) {
         return new Promise((resolve, reject) => {
@@ -181,56 +184,6 @@ export class LocalPackage extends Package {
         CodePushUtil.logMessage("Verifying signature for folder path: " + deployDir);
         NativeCodePush.decodeSignature({ publicKey, signature }).then(result => decodeSignatureSuccess(result.value), decodeSignatureFail);
     }
-    finishInstall(deployDir, installOptions, installSuccess, installError) {
-        async function backupPackageInformationFileIfNeeded(backupIfNeededDone) {
-            const pendingUpdate = await NativeAppInfo.isPendingUpdate();
-            if (pendingUpdate) {
-                // Don't back up the  currently installed update since it hasn't been "confirmed"
-                backupIfNeededDone(null, null);
-            }
-            else {
-                try {
-                    await LocalPackage.backupPackageInformationFile();
-                    backupIfNeededDone(null, null);
-                }
-                catch (err) {
-                    backupIfNeededDone(err, null);
-                }
-            }
-        }
-        LocalPackage.getCurrentOrDefaultPackage().then((oldPackage) => {
-            backupPackageInformationFileIfNeeded((backupError) => {
-                /* continue on error, current package information is missing if this is the first update */
-                this.writeNewPackageMetadata().then(() => {
-                    var invokeSuccessAndInstall = () => {
-                        CodePushUtil.logMessage("Install succeeded.");
-                        var installModeToUse = this.isMandatory ? installOptions.mandatoryInstallMode : installOptions.installMode;
-                        if (installModeToUse === InstallMode.IMMEDIATE) {
-                            /* invoke success before navigating */
-                            installSuccess && installSuccess(installModeToUse);
-                            /* no need for callbacks, the javascript context will reload */
-                            NativeCodePush.install({
-                                startLocation: deployDir,
-                                installMode: installModeToUse,
-                                minimumBackgroundDuration: installOptions.minimumBackgroundDuration
-                            });
-                        }
-                        else {
-                            NativeCodePush.install({
-                                startLocation: deployDir,
-                                installMode: installModeToUse,
-                                minimumBackgroundDuration: installOptions.minimumBackgroundDuration
-                            }).then(() => { installSuccess && installSuccess(installModeToUse); }, () => { installError && installError(); });
-                        }
-                    };
-                    /* package will be cleaned up after success, on the native side */
-                    invokeSuccessAndInstall();
-                }, (writeMetadataError) => {
-                    installError && installError(writeMetadataError);
-                });
-            });
-        }, installError);
-    }
     static async handleDeployment(newPackageLocation) {
         const manifestFile = {
             directory: Directory.Data,
@@ -253,17 +206,15 @@ export class LocalPackage extends Package {
         }
         return { deployDir: newPackageLocation, isDiffUpdate };
     }
-    async writeNewPackageMetadata() {
-        const timestamp = await NativeAppInfo.getApplicationBuildTime().catch(buildTimeError => {
-            CodePushUtil.logError("Could not get application build time. " + buildTimeError);
-        });
-        const appVersion = await NativeAppInfo.getApplicationVersion().catch(appVersionError => {
-            CodePushUtil.logError("Could not get application version." + appVersionError);
-        });
-        const currentPackageMetadata = {
-            nativeBuildTime: timestamp,
-            localPath: this.localPath,
-            appVersion: appVersion,
+    async createPackageMetadata(startLocation) {
+        const [nativeBuildTime, appVersion] = await Promise.all([
+            NativeAppInfo.getApplicationBuildTime(),
+            NativeAppInfo.getApplicationVersion(),
+        ]);
+        return {
+            nativeBuildTime,
+            localPath: startLocation,
+            appVersion,
             deploymentKey: this.deploymentKey,
             description: this.description,
             isMandatory: this.isMandatory,
@@ -274,9 +225,6 @@ export class LocalPackage extends Package {
             failedInstall: false,
             install: undefined
         };
-        return new Promise((resolve, reject) => {
-            LocalPackage.writeCurrentPackageInformation(currentPackageMetadata, error => error ? reject(error) : resolve());
-        });
     }
     static async handleCleanDeployment(newPackageLocation) {
         // no diff manifest
@@ -286,8 +234,11 @@ export class LocalPackage extends Package {
         return FileUtil.copyDirectoryEntriesTo(source, target);
     }
     static async copyCurrentPackage(newPackageLocation, ignoreList) {
+        const packageFile = await NativeAppInfo.isPendingUpdate()
+            ? LocalPackage.OldPackageInfoFile
+            : LocalPackage.PackageInfoFile;
         const currentPackagePath = await new Promise(resolve => {
-            LocalPackage.getPackage(LocalPackage.PackageInfoFile, (currentPackage) => resolve(currentPackage.localPath), () => resolve());
+            LocalPackage.getPackage(packageFile, (currentPackage) => resolve(currentPackage.localPath), () => resolve());
         });
         newPackageLocation = currentPackagePath ? newPackageLocation : newPackageLocation + "/public";
         // https://github.com/ionic-team/capacitor/pull/2514 Directory.Application variable was removed. (TODO - for check)
@@ -454,4 +405,5 @@ LocalPackage.PackageUpdateFileName = "update.zip";
 LocalPackage.PackageInfoFile = "currentPackage.json";
 LocalPackage.OldPackageInfoFile = "oldPackage.json";
 LocalPackage.DiffManifestFile = "hotcodepush.json";
+LocalPackage.installing = false;
 //# sourceMappingURL=localPackage.js.map

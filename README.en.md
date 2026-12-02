@@ -4,20 +4,22 @@
 
 `@utsource/capacitor-codepush` delivers HTML, CSS, JavaScript, and asset updates to Capacitor apps on Android and iOS through a self-hosted CodePush server. Changes to native plugins, permissions, or native configuration require a new native build.
 
+The plugin supports Capacitor 8.x and 9.x and is available from the public npm registry.
+
 ## Installation
 
 From the root of an existing Capacitor project, choose the command that matches the major version of `@capacitor/core`. Install Device, Dialog, and Filesystem as dependencies of the host app so Capacitor can register their native implementations.
 
-**Capacitor 9**
+**Capacitor 9.x**
 
 ```sh
-npm install github:UTSOURCE/capacitor-codepush#9.0.2 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
+npm install @utsource/capacitor-codepush@9 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
 ```
 
-**Capacitor 8**
+**Capacitor 8.x**
 
 ```sh
-npm install @utsource/capacitor-codepush@8.0.1 @capacitor/device@8 @capacitor/dialog@8 @capacitor/filesystem@8
+npm install @utsource/capacitor-codepush@cap8 @capacitor/device@8 @capacitor/dialog@8 @capacitor/filesystem@8
 ```
 
 To migrate from the old Git dependency, run `npm uninstall cap-codepush` first, install the matching package above, and update your imports to `@utsource/capacitor-codepush`. Older projects can use the original package: `cap-codepush@7` for Capacitor 7, `@3` for Capacitor 6, `@2` for Capacitor 5, and `@1` for Capacitor 4.
@@ -58,7 +60,6 @@ import { codePush, InstallMode } from '@utsource/capacitor-codepush';
 export async function checkForUpdates(): Promise<void> {
   if (!Capacitor.isNativePlatform()) return;
 
-  await codePush.notifyApplicationReady();
   await codePush.sync({
     updateDialog: false,
     installMode: InstallMode.ON_NEXT_RESTART,
@@ -67,7 +68,7 @@ export async function checkForUpdates(): Promise<void> {
 }
 ```
 
-`notifyApplicationReady()` confirms that the current update started successfully. An update left unconfirmed on its first launch can roll back on the next launch. With the settings above, an ordinary update takes effect on the next restart and a mandatory update reloads the app immediately after installation. If you also check when the app resumes, reuse the same entry point and avoid overlapping `sync()` calls.
+`sync()` calls `notifyApplicationReady()` to confirm that the current update started successfully. An update left unconfirmed on its first launch can roll back on the next launch. With the settings above, an ordinary update takes effect on the next restart and a mandatory update reloads the app immediately after installation. If you also check when the app resumes, reuse the same entry point and avoid overlapping `sync()` calls.
 
 ## Release to Staging
 

@@ -223,7 +223,13 @@ class CodePush implements CodePushCapacitorPlugin {
             } else {
               /* There is an update available for the current version. */
               var remotePackage: RemotePackage = <RemotePackage>remotePackageOrUpdateNotification;
-              const installFailed = await NativeAppInfo.isFailedUpdate(remotePackage.packageHash);
+              let installFailed: boolean;
+              try {
+                installFailed = await NativeAppInfo.isFailedUpdate(remotePackage.packageHash);
+              } catch (error) {
+                CodePushUtil.invokeErrorCallback(error, queryError);
+                return;
+              }
               var result: RemotePackage = new RemotePackage();
               result.appVersion = remotePackage.appVersion;
               result.deploymentKey = deploymentKey; // server does not send back the deployment key
@@ -300,58 +306,32 @@ class CodePush implements CodePushCapacitorPlugin {
    * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
    */
   public async sync(syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): Promise<SyncStatus> {
-    return await new Promise(
-      (resolve, reject) => {
-        /* Check if a sync is already in progress */
-        if (CodePush.SyncInProgress) {
-          /* A sync is already in progress */
-          CodePushUtil.logMessage("Sync already in progress.");
-          resolve(SyncStatus.IN_PROGRESS);
-          /* Must return here: without it the code below would still run and
-           * start a second concurrent syncInternal() while this promise is
-           * already resolved, causing duplicated downloads/installs. */
-          return;
-        }
+    if (CodePush.SyncInProgress) {
+      CodePushUtil.logMessage("Sync already in progress.");
+      return SyncStatus.IN_PROGRESS;
+    }
 
-        /* Create a callback that resets the SyncInProgress flag when the sync is complete
-        * If the sync status is a result status, then the sync must be complete and the flag must be updated
-        * Otherwise, do not change the flag and trigger the syncCallback as usual
-        */
-        const syncCallbackAndUpdateSyncInProgress: Callback<SyncStatus> = (err: Error | null, result: SyncStatus | null): void => {
-          if (err) {
-            syncOptions?.onSyncError && syncOptions.onSyncError(err);
-            CodePush.SyncInProgress = false;
-            reject(err);
-          } else {
-            /* Call the user's callback */
-            syncOptions?.onSyncStatusChanged && syncOptions.onSyncStatusChanged(result);
-
-            /* Check if the sync operation is over */
-            switch (result) {
-              case SyncStatus.ERROR:
-              case SyncStatus.UP_TO_DATE:
-              case SyncStatus.UPDATE_IGNORED:
-              case SyncStatus.UPDATE_INSTALLED:
-                /* The sync has completed */
-                CodePush.SyncInProgress = false;
-                resolve(result);
-                break;
-              default:
-                /* The sync is not yet complete, so do nothing */
-                break;
-            }
-          }
-        };
-
-        /* Begin the sync */
-        CodePush.SyncInProgress = true;
-        this.syncInternal(
-          syncCallbackAndUpdateSyncInProgress,
-          syncOptions,
-          downloadProgress,
-        );
+    const notify = <T>(callback: SuccessCallback<T> | undefined, value: T) => {
+      const logFailure = (error: Error) => CodePushUtil.logError("A sync callback failed.", error);
+      try {
+        Promise.resolve(callback?.(value)).catch(logFailure);
+      } catch (error) {
+        logFailure(error);
       }
-    );
+    };
+    const statusChanged = (status: SyncStatus) => notify(syncOptions?.onSyncStatusChanged, status);
+    CodePush.SyncInProgress = true;
+    try {
+      const status = await this.syncInternal(statusChanged, syncOptions, downloadProgress);
+      statusChanged(status);
+      return status;
+    } catch (error) {
+      CodePushUtil.logError("An error occurred during sync.", error);
+      notify(syncOptions?.onSyncError, error);
+      throw error;
+    } finally {
+      CodePush.SyncInProgress = false;
+    }
   }
 
   /**
@@ -360,13 +340,12 @@ class CodePush implements CodePushCapacitorPlugin {
    *
    * A helper function for the sync function. It does not check if another sync is ongoing.
    *
-   * @param syncCallback Optional callback to be called with the status of the sync operation.
-   *                     The callback will be called only once, and the possible statuses are defined by the SyncStatus enum.
+   * @param statusChanged Reports intermediate sync statuses.
    * @param syncOptions Optional SyncOptions parameter configuring the behavior of the sync operation.
    * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
    *
    */
-  private syncInternal(syncCallback?: Callback<any>, syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): void {
+  private async syncInternal(statusChanged: SuccessCallback<SyncStatus>, syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): Promise<SyncStatus> {
 
     /* No options were specified, use default */
     const defaultSyncOptions = this.getDefaultSyncOptions();
@@ -390,102 +369,54 @@ class CodePush implements CodePushCapacitorPlugin {
       CodePushUtil.copyUnassignedMembers(defaultSyncOptions, syncOptions);
     }
 
-    this.notifyApplicationReady();
+    await this.notifyApplicationReady();
+    statusChanged(SyncStatus.CHECKING_FOR_UPDATE);
+    const remotePackage = await new Promise<IRemotePackage>((resolve, reject) => {
+      this.checkForUpdate(resolve, reject, syncOptions.deploymentKey);
+    });
+    if (!remotePackage) return SyncStatus.UP_TO_DATE;
+    if (remotePackage.failedInstall && syncOptions.ignoreFailedUpdates) {
+      CodePushUtil.logMessage("An update is available, but it is being ignored due to have been previously rolled back.");
+      return SyncStatus.UPDATE_IGNORED;
+    }
 
-    const onError = (error: Error) => {
-      CodePushUtil.logError("An error occurred during sync.", error);
-      syncCallback && syncCallback(error, SyncStatus.ERROR);
-    };
-
-    const onInstallSuccess = (appliedWhen: InstallMode) => {
-      switch (appliedWhen) {
-        case InstallMode.ON_NEXT_RESTART:
-          CodePushUtil.logMessage("Update is installed and will be run on the next app restart.");
-          break;
-
-        case InstallMode.ON_NEXT_RESUME:
-          if (syncOptions.minimumBackgroundDuration > 0) {
-            CodePushUtil.logMessage(`Update is installed and will be run after the app has been in the background for at least ${syncOptions.minimumBackgroundDuration} seconds.`);
-          } else {
-            CodePushUtil.logMessage("Update is installed and will be run when the app next resumes.");
-          }
-
-          break;
-      }
-
-      syncCallback && syncCallback(null, SyncStatus.UPDATE_INSTALLED);
-    };
-
-    const onDownloadSuccess = (localPackage: ILocalPackage) => {
-      syncCallback && syncCallback(null, SyncStatus.INSTALLING_UPDATE);
-      localPackage.install(syncOptions).then(onInstallSuccess, onError);
-    };
-
-    const downloadAndInstallUpdate = (remotePackage: RemotePackage) => {
-      syncCallback && syncCallback(null, SyncStatus.DOWNLOADING_PACKAGE);
-      remotePackage.download(downloadProgress).then(onDownloadSuccess, onError);
-    };
-
-    const onUpdate = async (remotePackage: RemotePackage) => {
-      if (remotePackage === null) {
-        /* Then the app is up to date */
-        syncCallback && syncCallback(null, SyncStatus.UP_TO_DATE);
+    if (syncOptions.updateDialog) {
+      CodePushUtil.logMessage("Awaiting user action.");
+      statusChanged(SyncStatus.AWAITING_USER_ACTION);
+      const dialogOptions = syncOptions.updateDialog as UpdateDialogOptions;
+      const description = dialogOptions.appendReleaseDescription
+        ? dialogOptions.descriptionPrefix + remotePackage.description
+        : "";
+      if (remotePackage.isMandatory) {
+        await Dialog.alert({
+          message: dialogOptions.mandatoryUpdateMessage + description,
+          title: dialogOptions.updateTitle,
+          buttonTitle: dialogOptions.mandatoryContinueButtonLabel,
+        });
       } else {
-        if (remotePackage.failedInstall && syncOptions.ignoreFailedUpdates) {
-          CodePushUtil.logMessage("An update is available, but it is being ignored due to have been previously rolled back.");
-          syncCallback && syncCallback(null, SyncStatus.UPDATE_IGNORED);
-        } else {
-          if (syncOptions.updateDialog) {
-            CodePushUtil.logMessage("Awaiting user action.");
-            syncCallback && syncCallback(null, SyncStatus.AWAITING_USER_ACTION);
-
-            const dlgOpts: UpdateDialogOptions = <UpdateDialogOptions>syncOptions.updateDialog;
-
-            if (remotePackage.isMandatory) {
-              /* Alert user */
-              const message = dlgOpts.appendReleaseDescription ?
-                dlgOpts.mandatoryUpdateMessage + dlgOpts.descriptionPrefix + remotePackage.description :
-                dlgOpts.mandatoryUpdateMessage;
-              await Dialog.alert(
-                {
-                  message,
-                  title: dlgOpts.updateTitle,
-                  buttonTitle: dlgOpts.mandatoryContinueButtonLabel
-                }
-              );
-              downloadAndInstallUpdate(remotePackage);
-            } else {
-              /* Confirm update with user */
-              const message = dlgOpts.appendReleaseDescription ?
-                dlgOpts.optionalUpdateMessage + dlgOpts.descriptionPrefix + remotePackage.description
-                : dlgOpts.optionalUpdateMessage;
-
-              const confirmResult: ConfirmResult = await Dialog.confirm({
-                message,
-                title: dlgOpts.updateTitle,
-                okButtonTitle: dlgOpts.optionalInstallButtonLabel,
-                cancelButtonTitle: dlgOpts.optionalIgnoreButtonLabel
-              });
-
-              if (confirmResult.value === true) {
-                /* Install */
-                downloadAndInstallUpdate(remotePackage);
-              } else {
-                /* Cancel */
-                CodePushUtil.logMessage("User cancelled the update.");
-                syncCallback && syncCallback(null, SyncStatus.UPDATE_IGNORED);
-              }
-            }
-          } else {
-            /* No user interaction */
-            downloadAndInstallUpdate(remotePackage);
-          }
+        const confirmation: ConfirmResult = await Dialog.confirm({
+          message: dialogOptions.optionalUpdateMessage + description,
+          title: dialogOptions.updateTitle,
+          okButtonTitle: dialogOptions.optionalInstallButtonLabel,
+          cancelButtonTitle: dialogOptions.optionalIgnoreButtonLabel,
+        });
+        if (!confirmation.value) {
+          CodePushUtil.logMessage("User cancelled the update.");
+          return SyncStatus.UPDATE_IGNORED;
         }
       }
-    };
+    }
 
-    syncCallback && syncCallback(null, SyncStatus.CHECKING_FOR_UPDATE);
-    this.checkForUpdate(onUpdate, onError, syncOptions.deploymentKey);
+    statusChanged(SyncStatus.DOWNLOADING_PACKAGE);
+    const localPackage = await remotePackage.download(downloadProgress);
+    statusChanged(SyncStatus.INSTALLING_UPDATE);
+    const mode = await localPackage.install(syncOptions);
+    if (mode === InstallMode.ON_NEXT_RESTART) {
+      CodePushUtil.logMessage("Update is installed and will be run on the next app restart.");
+    } else if (mode === InstallMode.ON_NEXT_RESUME) {
+      CodePushUtil.logMessage("Update is installed and will be run when the app resumes and the minimum background duration has elapsed.");
+    }
+    return SyncStatus.UPDATE_INSTALLED;
   }
 
   /**

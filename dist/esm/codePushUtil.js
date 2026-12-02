@@ -2,6 +2,10 @@
  * Callback / error / logging utilities.
  */
 export class CodePushUtil {
+    static createOperationId() {
+        const bytes = crypto.getRandomValues(new Uint8Array(16));
+        return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+    }
     /**
      * Performs a copy of all members of fromParameter to toParameter, with the condition that they are unassigned or null in toParameter.
      */

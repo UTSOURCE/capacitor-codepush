@@ -45,11 +45,13 @@ export class LocalPackage extends Package implements ILocalPackage {
     private static DiffManifestFile: string = "hotcodepush.json";
 
     private static DefaultInstallOptions: InstallOptions;
+    private static installing = false;
 
     /**
      * The local storage path where this package is located.
      */
     localPath: string;
+    downloadId?: string;
 
     /**
      * Indicates if the current application run is the first one after the package was applied.
@@ -64,51 +66,50 @@ export class LocalPackage extends Package implements ILocalPackage {
      * @param installOptions Optional parameter used for customizing the installation behavior.
      */
     public async install(installOptions?: InstallOptions): Promise<InstallMode> {
-        return new Promise<InstallMode>(async (resolve, reject) => {
+        if (LocalPackage.installing) throw new Error("A CodePush installation is already in progress.");
+        LocalPackage.installing = true;
+        let candidate: string | undefined;
+        const archive = this.downloadId;
+        try {
+            CodePushUtil.logMessage("Installing update");
+            const options = { ...installOptions };
+            CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), options);
+            const unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
             try {
-                CodePushUtil.logMessage("Installing update");
-
-                if (!installOptions) {
-                    installOptions = LocalPackage.getDefaultInstallOptions();
-                } else {
-                    CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), installOptions);
-                }
-
-                var installError: ErrorCallback = (error: Error): void => {
-                    CodePushUtil.invokeErrorCallback(error, reject);
-                    Sdk.reportStatusDeploy(this, AcquisitionStatus.DeploymentFailed, this.deploymentKey);
-                };
-
-                let unzipDir;
-                try {
-                    unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
-                } catch (error) {
-                    installError(error);
-                    return;
-                }
-
-                try {
-                    await NativeCodePush.unzip({zipFile: this.localPath, targetDirectory: unzipDir});
-                } catch (unzipError) {
-                    installError(new Error("Could not unzip package" + CodePushUtil.getErrorMessage(unzipError)));
-                    return;
-                }
-
-                try {
-                    const newPackageLocation = LocalPackage.VersionsDir + "/" + this.packageHash;
-                    const deploymentResult = await LocalPackage.handleDeployment(newPackageLocation);
-                    await this.verifyPackage(deploymentResult);
-                    // Validate the entry point before replacing the stable package metadata.
-                    await NativeCodePush.preInstall({startLocation: deploymentResult.deployDir});
-                    this.localPath = deploymentResult.deployDir;
-                    this.finishInstall(deploymentResult.deployDir, installOptions, resolve, installError);
-                } catch (error) {
-                    installError(error);
-                }
-            } catch (e) {
-                installError && installError(new Error("An error occured while installing the package. " + CodePushUtil.getErrorMessage(e)));
+                await NativeCodePush.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
+            } catch (error) {
+                throw new Error("Could not unzip package: " + CodePushUtil.getErrorMessage(error));
             }
-        });
+
+            candidate = LocalPackage.VersionsDir + "/" + CodePushUtil.createOperationId();
+            const deploymentResult = await LocalPackage.handleDeployment(candidate);
+            await this.verifyPackage(deploymentResult);
+            const startLocation = deploymentResult.deployDir;
+            await NativeCodePush.preInstall({ startLocation });
+            const packageMetadata = await this.createPackageMetadata(startLocation);
+            const installMode = this.isMandatory ? options.mandatoryInstallMode : options.installMode;
+            await NativeCodePush.install({
+                startLocation,
+                installMode,
+                minimumBackgroundDuration: options.minimumBackgroundDuration,
+                packageMetadata: JSON.stringify(packageMetadata),
+                downloadId: archive,
+            });
+            this.downloadId = undefined;
+            this.localPath = startLocation;
+            CodePushUtil.logMessage("Install succeeded.");
+            return installMode;
+        } catch (error) {
+            if (candidate) await FileUtil.deleteDataDirectory(candidate).catch(() => {});
+            if (archive) {
+                await Filesystem.deleteFile({ directory: Directory.Cache, path: "codepush/" + archive + ".zip" }).catch(() => {});
+                this.downloadId = undefined;
+            }
+            Sdk.reportStatusDeploy(this, AcquisitionStatus.DeploymentFailed, this.deploymentKey);
+            throw error;
+        } finally {
+            LocalPackage.installing = false;
+        }
     }
 
     private verifyPackage(deploymentResult: DeploymentResult): Promise<void> {
@@ -246,56 +247,6 @@ export class LocalPackage extends Package implements ILocalPackage {
         NativeCodePush.decodeSignature({publicKey, signature}).then(result => decodeSignatureSuccess(result.value), decodeSignatureFail);
     }
 
-    private finishInstall(deployDir: string, installOptions: InstallOptions, installSuccess: SuccessCallback<InstallMode>, installError: ErrorCallback): void {
-        async function backupPackageInformationFileIfNeeded(backupIfNeededDone: Callback<void>) {
-            const pendingUpdate = await NativeAppInfo.isPendingUpdate();
-            if (pendingUpdate) {
-                // Don't back up the  currently installed update since it hasn't been "confirmed"
-                backupIfNeededDone(null, null);
-            } else {
-                try {
-                    await LocalPackage.backupPackageInformationFile();
-                    backupIfNeededDone(null, null);
-                } catch (err) {
-                    backupIfNeededDone(err, null);
-                }
-            }
-        }
-
-        LocalPackage.getCurrentOrDefaultPackage().then((oldPackage: LocalPackage) => {
-            backupPackageInformationFileIfNeeded((backupError: Error) => {
-                /* continue on error, current package information is missing if this is the first update */
-                this.writeNewPackageMetadata().then(() => {
-                    var invokeSuccessAndInstall = () => {
-                        CodePushUtil.logMessage("Install succeeded.");
-                        var installModeToUse: InstallMode = this.isMandatory ? installOptions.mandatoryInstallMode : installOptions.installMode;
-                        if (installModeToUse === InstallMode.IMMEDIATE) {
-                            /* invoke success before navigating */
-                            installSuccess && installSuccess(installModeToUse);
-                            /* no need for callbacks, the javascript context will reload */
-                            NativeCodePush.install({
-                                startLocation: deployDir,
-                                installMode: installModeToUse,
-                                minimumBackgroundDuration: installOptions.minimumBackgroundDuration
-                            });
-                        } else {
-                            NativeCodePush.install({
-                                startLocation: deployDir,
-                                installMode: installModeToUse,
-                                minimumBackgroundDuration: installOptions.minimumBackgroundDuration
-                            }).then(() => { installSuccess && installSuccess(installModeToUse); }, () => { installError && installError(); });
-                        }
-                    };
-
-                    /* package will be cleaned up after success, on the native side */
-                    invokeSuccessAndInstall();
-                }, (writeMetadataError: Error) => {
-                    installError && installError(writeMetadataError);
-                });
-            });
-        }, installError);
-    }
-
     private static async handleDeployment(newPackageLocation: string): Promise<DeploymentResult> {
         const manifestFile: GetUriOptions = {
             directory: Directory.Data,
@@ -321,18 +272,15 @@ export class LocalPackage extends Package implements ILocalPackage {
         return {deployDir: newPackageLocation, isDiffUpdate};
     }
 
-    private async writeNewPackageMetadata(): Promise<void> {
-        const timestamp = await NativeAppInfo.getApplicationBuildTime().catch(buildTimeError => {
-            CodePushUtil.logError("Could not get application build time. " + buildTimeError);
-        });
-        const appVersion = await NativeAppInfo.getApplicationVersion().catch(appVersionError => {
-            CodePushUtil.logError("Could not get application version." + appVersionError);
-        });
-
-        const currentPackageMetadata: IPackageInfoMetadata = {
-            nativeBuildTime: timestamp as string,
-            localPath: this.localPath,
-            appVersion: appVersion as string,
+    private async createPackageMetadata(startLocation: string): Promise<IPackageInfoMetadata> {
+        const [nativeBuildTime, appVersion] = await Promise.all([
+            NativeAppInfo.getApplicationBuildTime(),
+            NativeAppInfo.getApplicationVersion(),
+        ]);
+        return {
+            nativeBuildTime,
+            localPath: startLocation,
+            appVersion,
             deploymentKey: this.deploymentKey,
             description: this.description,
             isMandatory: this.isMandatory,
@@ -343,10 +291,6 @@ export class LocalPackage extends Package implements ILocalPackage {
             failedInstall: false,
             install: undefined
         };
-
-        return new Promise<void>((resolve, reject) => {
-            LocalPackage.writeCurrentPackageInformation(currentPackageMetadata, error => error ? reject(error) : resolve());
-        });
     }
 
     private static async handleCleanDeployment(newPackageLocation: string): Promise<void> {

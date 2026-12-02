@@ -5,6 +5,10 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
      * Callback / error / logging utilities.
      */
     class CodePushUtil {
+        static createOperationId() {
+            const bytes = crypto.getRandomValues(new Uint8Array(16));
+            return Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+        }
         /**
          * Performs a copy of all members of fromParameter to toParameter, with the condition that they are unassigned or null in toParameter.
          */
@@ -626,51 +630,54 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          * @param installOptions Optional parameter used for customizing the installation behavior.
          */
         async install(installOptions) {
-            return new Promise(async (resolve, reject) => {
+            if (LocalPackage.installing)
+                throw new Error("A CodePush installation is already in progress.");
+            LocalPackage.installing = true;
+            let candidate;
+            const archive = this.downloadId;
+            try {
+                CodePushUtil.logMessage("Installing update");
+                const options = Object.assign({}, installOptions);
+                CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), options);
+                const unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
                 try {
-                    CodePushUtil.logMessage("Installing update");
-                    if (!installOptions) {
-                        installOptions = LocalPackage.getDefaultInstallOptions();
-                    }
-                    else {
-                        CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), installOptions);
-                    }
-                    var installError = (error) => {
-                        CodePushUtil.invokeErrorCallback(error, reject);
-                        Sdk.reportStatusDeploy(this, acquisitionSdk.AcquisitionStatus.DeploymentFailed, this.deploymentKey);
-                    };
-                    let unzipDir;
-                    try {
-                        unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
-                    }
-                    catch (error) {
-                        installError(error);
-                        return;
-                    }
-                    try {
-                        await CodePush$1.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
-                    }
-                    catch (unzipError) {
-                        installError(new Error("Could not unzip package" + CodePushUtil.getErrorMessage(unzipError)));
-                        return;
-                    }
-                    try {
-                        const newPackageLocation = LocalPackage.VersionsDir + "/" + this.packageHash;
-                        const deploymentResult = await LocalPackage.handleDeployment(newPackageLocation);
-                        await this.verifyPackage(deploymentResult);
-                        // Validate the entry point before replacing the stable package metadata.
-                        await CodePush$1.preInstall({ startLocation: deploymentResult.deployDir });
-                        this.localPath = deploymentResult.deployDir;
-                        this.finishInstall(deploymentResult.deployDir, installOptions, resolve, installError);
-                    }
-                    catch (error) {
-                        installError(error);
-                    }
+                    await CodePush$1.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
                 }
-                catch (e) {
-                    installError && installError(new Error("An error occured while installing the package. " + CodePushUtil.getErrorMessage(e)));
+                catch (error) {
+                    throw new Error("Could not unzip package: " + CodePushUtil.getErrorMessage(error));
                 }
-            });
+                candidate = LocalPackage.VersionsDir + "/" + CodePushUtil.createOperationId();
+                const deploymentResult = await LocalPackage.handleDeployment(candidate);
+                await this.verifyPackage(deploymentResult);
+                const startLocation = deploymentResult.deployDir;
+                await CodePush$1.preInstall({ startLocation });
+                const packageMetadata = await this.createPackageMetadata(startLocation);
+                const installMode = this.isMandatory ? options.mandatoryInstallMode : options.installMode;
+                await CodePush$1.install({
+                    startLocation,
+                    installMode,
+                    minimumBackgroundDuration: options.minimumBackgroundDuration,
+                    packageMetadata: JSON.stringify(packageMetadata),
+                    downloadId: archive,
+                });
+                this.downloadId = undefined;
+                this.localPath = startLocation;
+                CodePushUtil.logMessage("Install succeeded.");
+                return installMode;
+            }
+            catch (error) {
+                if (candidate)
+                    await FileUtil.deleteDataDirectory(candidate).catch(() => { });
+                if (archive) {
+                    await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Cache, path: "codepush/" + archive + ".zip" }).catch(() => { });
+                    this.downloadId = undefined;
+                }
+                Sdk.reportStatusDeploy(this, acquisitionSdk.AcquisitionStatus.DeploymentFailed, this.deploymentKey);
+                throw error;
+            }
+            finally {
+                LocalPackage.installing = false;
+            }
         }
         verifyPackage(deploymentResult) {
             return new Promise((resolve, reject) => {
@@ -786,56 +793,6 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             CodePushUtil.logMessage("Verifying signature for folder path: " + deployDir);
             CodePush$1.decodeSignature({ publicKey, signature }).then(result => decodeSignatureSuccess(result.value), decodeSignatureFail);
         }
-        finishInstall(deployDir, installOptions, installSuccess, installError) {
-            async function backupPackageInformationFileIfNeeded(backupIfNeededDone) {
-                const pendingUpdate = await NativeAppInfo.isPendingUpdate();
-                if (pendingUpdate) {
-                    // Don't back up the  currently installed update since it hasn't been "confirmed"
-                    backupIfNeededDone(null, null);
-                }
-                else {
-                    try {
-                        await LocalPackage.backupPackageInformationFile();
-                        backupIfNeededDone(null, null);
-                    }
-                    catch (err) {
-                        backupIfNeededDone(err, null);
-                    }
-                }
-            }
-            LocalPackage.getCurrentOrDefaultPackage().then((oldPackage) => {
-                backupPackageInformationFileIfNeeded((backupError) => {
-                    /* continue on error, current package information is missing if this is the first update */
-                    this.writeNewPackageMetadata().then(() => {
-                        var invokeSuccessAndInstall = () => {
-                            CodePushUtil.logMessage("Install succeeded.");
-                            var installModeToUse = this.isMandatory ? installOptions.mandatoryInstallMode : installOptions.installMode;
-                            if (installModeToUse === exports.InstallMode.IMMEDIATE) {
-                                /* invoke success before navigating */
-                                installSuccess && installSuccess(installModeToUse);
-                                /* no need for callbacks, the javascript context will reload */
-                                CodePush$1.install({
-                                    startLocation: deployDir,
-                                    installMode: installModeToUse,
-                                    minimumBackgroundDuration: installOptions.minimumBackgroundDuration
-                                });
-                            }
-                            else {
-                                CodePush$1.install({
-                                    startLocation: deployDir,
-                                    installMode: installModeToUse,
-                                    minimumBackgroundDuration: installOptions.minimumBackgroundDuration
-                                }).then(() => { installSuccess && installSuccess(installModeToUse); }, () => { installError && installError(); });
-                            }
-                        };
-                        /* package will be cleaned up after success, on the native side */
-                        invokeSuccessAndInstall();
-                    }, (writeMetadataError) => {
-                        installError && installError(writeMetadataError);
-                    });
-                });
-            }, installError);
-        }
         static async handleDeployment(newPackageLocation) {
             const manifestFile = {
                 directory: filesystem.Directory.Data,
@@ -858,17 +815,15 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             }
             return { deployDir: newPackageLocation, isDiffUpdate };
         }
-        async writeNewPackageMetadata() {
-            const timestamp = await NativeAppInfo.getApplicationBuildTime().catch(buildTimeError => {
-                CodePushUtil.logError("Could not get application build time. " + buildTimeError);
-            });
-            const appVersion = await NativeAppInfo.getApplicationVersion().catch(appVersionError => {
-                CodePushUtil.logError("Could not get application version." + appVersionError);
-            });
-            const currentPackageMetadata = {
-                nativeBuildTime: timestamp,
-                localPath: this.localPath,
-                appVersion: appVersion,
+        async createPackageMetadata(startLocation) {
+            const [nativeBuildTime, appVersion] = await Promise.all([
+                NativeAppInfo.getApplicationBuildTime(),
+                NativeAppInfo.getApplicationVersion(),
+            ]);
+            return {
+                nativeBuildTime,
+                localPath: startLocation,
+                appVersion,
                 deploymentKey: this.deploymentKey,
                 description: this.description,
                 isMandatory: this.isMandatory,
@@ -879,9 +834,6 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 failedInstall: false,
                 install: undefined
             };
-            return new Promise((resolve, reject) => {
-                LocalPackage.writeCurrentPackageInformation(currentPackageMetadata, error => error ? reject(error) : resolve());
-            });
         }
         static async handleCleanDeployment(newPackageLocation) {
             // no diff manifest
@@ -891,8 +843,11 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             return FileUtil.copyDirectoryEntriesTo(source, target);
         }
         static async copyCurrentPackage(newPackageLocation, ignoreList) {
+            const packageFile = await NativeAppInfo.isPendingUpdate()
+                ? LocalPackage.OldPackageInfoFile
+                : LocalPackage.PackageInfoFile;
             const currentPackagePath = await new Promise(resolve => {
-                LocalPackage.getPackage(LocalPackage.PackageInfoFile, (currentPackage) => resolve(currentPackage.localPath), () => resolve());
+                LocalPackage.getPackage(packageFile, (currentPackage) => resolve(currentPackage.localPath), () => resolve());
             });
             newPackageLocation = currentPackagePath ? newPackageLocation : newPackageLocation + "/public";
             // https://github.com/ionic-team/capacitor/pull/2514 Directory.Application variable was removed. (TODO - for check)
@@ -1059,87 +1014,90 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
     LocalPackage.PackageInfoFile = "currentPackage.json";
     LocalPackage.OldPackageInfoFile = "oldPackage.json";
     LocalPackage.DiffManifestFile = "hotcodepush.json";
+    LocalPackage.installing = false;
 
     /**
      * Defines a remote package, which represents an update package available for download.
      */
     class RemotePackage extends Package {
-        constructor() {
-            super(...arguments);
-            this.isDownloading = false;
-        }
         /**
          * Downloads the package update from the CodePush service.
-         * TODO: implement download progress
          *
          * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
          */
         async download(downloadProgress) {
+            if (this.activeDownload)
+                throw new Error("This update is already downloading.");
+            const id = CodePushUtil.createOperationId();
+            const controller = new AbortController();
+            const result = this.downloadPackage(id, controller.signal, downloadProgress);
+            this.activeDownload = { id, controller, result };
+            try {
+                return await result;
+            }
+            finally {
+                this.activeDownload = undefined;
+            }
+        }
+        async downloadPackage(id, signal, downloadProgress) {
             CodePushUtil.logMessage("Downloading update");
             if (!this.downloadUrl) {
-                CodePushUtil.throwError(new Error("The remote package does not contain a download URL."));
+                throw new Error("The remote package does not contain a download URL.");
             }
-            this.isDownloading = true;
-            const file = LocalPackage.DownloadDir + "/" + LocalPackage.PackageUpdateFileName;
-            const fullPath = await FileUtil.getUri(filesystem.Directory.Data, file);
             let progressHandle;
+            let fullPath;
             try {
-                // create directory if not exists
-                if (!(await FileUtil.directoryExists(filesystem.Directory.Data, LocalPackage.DownloadDir))) {
-                    await filesystem.Filesystem.mkdir({
-                        path: LocalPackage.DownloadDir,
-                        directory: filesystem.Directory.Data,
-                        recursive: true,
-                    });
-                }
-                // 原生层流式下载到磁盘：整包不再一次性读进 JS 内存（旧实现用 blob 会把
-                // ~10MB 包全部载入 WebView 内存，低端机有 OOM 风险），同时绕开 CORS。
-                // progress 事件由原生按 chunk 上报（Android/iOS 100ms 节流）。
                 if (downloadProgress) {
-                    progressHandle = await filesystem.Filesystem.addListener("progress", (p) => {
-                        if (p.url !== this.downloadUrl)
+                    progressHandle = await CodePush$1.addListener("codePushDownloadProgress", (progress) => {
+                        if (progress.id !== id || signal.aborted)
                             return;
                         try {
-                            downloadProgress({ totalBytes: p.contentLength, receivedBytes: p.bytes });
+                            downloadProgress({ totalBytes: progress.totalBytes, receivedBytes: progress.receivedBytes });
                         }
                         catch (_) { /* consumer callback must not break the download */ }
                     });
                 }
                 const MAX_ATTEMPTS = 3;
-                let lastError;
                 for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+                    signal.throwIfAborted();
                     try {
-                        // 每次重试前删除残留的半截文件，避免续写到损坏包
-                        if (await FileUtil.fileExists(filesystem.Directory.Data, file)) {
-                            await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Data, path: file });
-                        }
-                        await filesystem.Filesystem.downloadFile({
-                            url: this.downloadUrl,
-                            path: file,
-                            directory: filesystem.Directory.Data,
-                            recursive: true,
-                            progress: !!downloadProgress,
-                        });
-                        lastError = undefined;
+                        const result = await CodePush$1.downloadUpdate({ id, url: this.downloadUrl, progress: !!downloadProgress });
+                        fullPath = result.value;
                         break;
                     }
                     catch (e) {
-                        lastError = e;
+                        signal.throwIfAborted();
                         CodePushUtil.logMessage(`Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)));
-                        if (attempt < MAX_ATTEMPTS) {
-                            await new Promise((resolve) => setTimeout(resolve, attempt * 500));
-                        }
+                        if (attempt === MAX_ATTEMPTS)
+                            throw e;
+                        await new Promise((resolve) => setTimeout(resolve, attempt * 500));
                     }
                 }
-                if (lastError) {
-                    throw lastError;
-                }
+                signal.throwIfAborted();
+                const installFailed = await NativeAppInfo.isFailedUpdate(this.packageHash);
+                signal.throwIfAborted();
+                const localPackage = new LocalPackage();
+                localPackage.deploymentKey = this.deploymentKey;
+                localPackage.description = this.description;
+                localPackage.label = this.label;
+                localPackage.appVersion = this.appVersion;
+                localPackage.isMandatory = this.isMandatory;
+                localPackage.packageHash = this.packageHash;
+                localPackage.isFirstRun = false;
+                localPackage.failedInstall = installFailed;
+                localPackage.localPath = fullPath;
+                CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
+                localPackage.downloadId = id;
+                await Sdk.queueDownloadReport(localPackage);
+                signal.throwIfAborted();
+                return localPackage;
             }
-            catch (e) {
-                // 修复旧代码的运算符优先级 bug：
-                //   "..." + (e && e.message) ? e.message : ""   -> 恒为 truthy，永远取前者
-                const message = (e && e.message) || String(e || "unknown error");
-                CodePushUtil.throwError(new Error("An error occured while downloading the package. " + message));
+            catch (error) {
+                if (fullPath) {
+                    await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Cache, path: "codepush/" + id + ".zip" }).catch(() => { });
+                }
+                signal.throwIfAborted();
+                throw new Error("An error occurred while downloading the package. " + CodePushUtil.getErrorMessage(error));
             }
             finally {
                 if (progressHandle) {
@@ -1148,32 +1106,19 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                     }
                     catch (_) { /* ignore */ }
                 }
-                this.isDownloading = false;
             }
-            const installFailed = await NativeAppInfo.isFailedUpdate(this.packageHash);
-            const localPackage = new LocalPackage();
-            localPackage.deploymentKey = this.deploymentKey;
-            localPackage.description = this.description;
-            localPackage.label = this.label;
-            localPackage.appVersion = this.appVersion;
-            localPackage.isMandatory = this.isMandatory;
-            localPackage.packageHash = this.packageHash;
-            localPackage.isFirstRun = false;
-            localPackage.failedInstall = installFailed;
-            localPackage.localPath = fullPath;
-            CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
-            await Sdk.queueDownloadReport(localPackage);
-            return localPackage;
         }
         /**
          * Aborts the current download session, previously started with download().
          */
         async abortDownload() {
-            // TODO: implement download abort
-            return new Promise((resolve) => {
-                this.isDownloading = false;
-                resolve();
-            });
+            const active = this.activeDownload;
+            if (!active)
+                return;
+            active.controller.abort();
+            const finished = active.result.catch(() => { });
+            await CodePush$1.cancelDownload({ id: active.id });
+            await finished;
         }
     }
 
@@ -1193,8 +1138,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          */
         SyncStatus[SyncStatus["UP_TO_DATE"] = 0] = "UP_TO_DATE";
         /**
-         * Result status - an update is available, it has been downloaded, unzipped and copied to the deployment folder.
-         * After the completion of the callback invoked with SyncStatus.UPDATE_INSTALLED, the application will be reloaded with the updated code and resources.
+         * Result status - the native plugin accepted the update and will activate it according to the install mode.
          */
         SyncStatus[SyncStatus["UPDATE_INSTALLED"] = 1] = "UPDATE_INSTALLED";
         /**
@@ -1356,7 +1300,14 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                             else {
                                 /* There is an update available for the current version. */
                                 var remotePackage = remotePackageOrUpdateNotification;
-                                const installFailed = await NativeAppInfo.isFailedUpdate(remotePackage.packageHash);
+                                let installFailed;
+                                try {
+                                    installFailed = await NativeAppInfo.isFailedUpdate(remotePackage.packageHash);
+                                }
+                                catch (error) {
+                                    CodePushUtil.invokeErrorCallback(error, queryError);
+                                    return;
+                                }
                                 var result = new RemotePackage();
                                 result.appVersion = remotePackage.appVersion;
                                 result.deploymentKey = deploymentKey; // server does not send back the deployment key
@@ -1379,7 +1330,10 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 const queryUpdate = async () => {
                     try {
                         const acquisitionManager = await Sdk.getAcquisitionManager(deploymentKey);
-                        const localPackage = await LocalPackage.getCurrentOrDefaultPackage();
+                        const pendingUpdate = await NativeAppInfo.isPendingUpdate();
+                        const localPackage = pendingUpdate
+                            ? await LocalPackage.getOldOrDefaultPackage()
+                            : await LocalPackage.getCurrentOrDefaultPackage();
                         try {
                             const currentBinaryVersion = await NativeAppInfo.getApplicationVersion();
                             localPackage.appVersion = currentBinaryVersion;
@@ -1432,47 +1386,34 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
          */
         async sync(syncOptions, downloadProgress) {
-            return await new Promise((resolve, reject) => {
-                /* Check if a sync is already in progress */
-                if (CodePush.SyncInProgress) {
-                    /* A sync is already in progress */
-                    CodePushUtil.logMessage("Sync already in progress.");
-                    resolve(exports.SyncStatus.IN_PROGRESS);
-                    /* Must return here: without it the code below would still run and
-                     * start a second concurrent syncInternal() while this promise is
-                     * already resolved, causing duplicated downloads/installs. */
-                    return;
+            if (CodePush.SyncInProgress) {
+                CodePushUtil.logMessage("Sync already in progress.");
+                return exports.SyncStatus.IN_PROGRESS;
+            }
+            const notify = (callback, value) => {
+                const logFailure = (error) => CodePushUtil.logError("A sync callback failed.", error);
+                try {
+                    Promise.resolve(callback === null || callback === void 0 ? void 0 : callback(value)).catch(logFailure);
                 }
-                /* Create a callback that resets the SyncInProgress flag when the sync is complete
-                * If the sync status is a result status, then the sync must be complete and the flag must be updated
-                * Otherwise, do not change the flag and trigger the syncCallback as usual
-                */
-                const syncCallbackAndUpdateSyncInProgress = (err, result) => {
-                    if (err) {
-                        (syncOptions === null || syncOptions === void 0 ? void 0 : syncOptions.onSyncError) && syncOptions.onSyncError(err);
-                        CodePush.SyncInProgress = false;
-                        reject(err);
-                    }
-                    else {
-                        /* Call the user's callback */
-                        (syncOptions === null || syncOptions === void 0 ? void 0 : syncOptions.onSyncStatusChanged) && syncOptions.onSyncStatusChanged(result);
-                        /* Check if the sync operation is over */
-                        switch (result) {
-                            case exports.SyncStatus.ERROR:
-                            case exports.SyncStatus.UP_TO_DATE:
-                            case exports.SyncStatus.UPDATE_IGNORED:
-                            case exports.SyncStatus.UPDATE_INSTALLED:
-                                /* The sync has completed */
-                                CodePush.SyncInProgress = false;
-                                resolve(result);
-                                break;
-                        }
-                    }
-                };
-                /* Begin the sync */
-                CodePush.SyncInProgress = true;
-                this.syncInternal(syncCallbackAndUpdateSyncInProgress, syncOptions, downloadProgress);
-            });
+                catch (error) {
+                    logFailure(error);
+                }
+            };
+            const statusChanged = (status) => notify(syncOptions === null || syncOptions === void 0 ? void 0 : syncOptions.onSyncStatusChanged, status);
+            CodePush.SyncInProgress = true;
+            try {
+                const status = await this.syncInternal(statusChanged, syncOptions, downloadProgress);
+                statusChanged(status);
+                return status;
+            }
+            catch (error) {
+                CodePushUtil.logError("An error occurred during sync.", error);
+                notify(syncOptions === null || syncOptions === void 0 ? void 0 : syncOptions.onSyncError, error);
+                throw error;
+            }
+            finally {
+                CodePush.SyncInProgress = false;
+            }
         }
         /**
          * Convenience method for installing updates in one method call.
@@ -1480,13 +1421,12 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          *
          * A helper function for the sync function. It does not check if another sync is ongoing.
          *
-         * @param syncCallback Optional callback to be called with the status of the sync operation.
-         *                     The callback will be called only once, and the possible statuses are defined by the SyncStatus enum.
+         * @param statusChanged Reports intermediate sync statuses.
          * @param syncOptions Optional SyncOptions parameter configuring the behavior of the sync operation.
          * @param downloadProgress Optional callback invoked during the download process. It is called several times with one DownloadProgress parameter.
          *
          */
-        syncInternal(syncCallback, syncOptions, downloadProgress) {
+        async syncInternal(statusChanged, syncOptions, downloadProgress) {
             /* No options were specified, use default */
             const defaultSyncOptions = this.getDefaultSyncOptions();
             if (!syncOptions) {
@@ -1509,93 +1449,57 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 /* Handle other options. Dialog options will not be overwritten. */
                 CodePushUtil.copyUnassignedMembers(defaultSyncOptions, syncOptions);
             }
-            this.notifyApplicationReady();
-            const onError = (error) => {
-                CodePushUtil.logError("An error occurred during sync.", error);
-                syncCallback && syncCallback(error, exports.SyncStatus.ERROR);
-            };
-            const onInstallSuccess = (appliedWhen) => {
-                switch (appliedWhen) {
-                    case exports.InstallMode.ON_NEXT_RESTART:
-                        CodePushUtil.logMessage("Update is installed and will be run on the next app restart.");
-                        break;
-                    case exports.InstallMode.ON_NEXT_RESUME:
-                        if (syncOptions.minimumBackgroundDuration > 0) {
-                            CodePushUtil.logMessage(`Update is installed and will be run after the app has been in the background for at least ${syncOptions.minimumBackgroundDuration} seconds.`);
-                        }
-                        else {
-                            CodePushUtil.logMessage("Update is installed and will be run when the app next resumes.");
-                        }
-                        break;
-                }
-                syncCallback && syncCallback(null, exports.SyncStatus.UPDATE_INSTALLED);
-            };
-            const onDownloadSuccess = (localPackage) => {
-                syncCallback && syncCallback(null, exports.SyncStatus.INSTALLING_UPDATE);
-                localPackage.install(syncOptions).then(onInstallSuccess, onError);
-            };
-            const downloadAndInstallUpdate = (remotePackage) => {
-                syncCallback && syncCallback(null, exports.SyncStatus.DOWNLOADING_PACKAGE);
-                remotePackage.download(downloadProgress).then(onDownloadSuccess, onError);
-            };
-            const onUpdate = async (remotePackage) => {
-                if (remotePackage === null) {
-                    /* Then the app is up to date */
-                    syncCallback && syncCallback(null, exports.SyncStatus.UP_TO_DATE);
+            await this.notifyApplicationReady();
+            if (await NativeAppInfo.isPendingUpdate())
+                return exports.SyncStatus.UPDATE_INSTALLED;
+            statusChanged(exports.SyncStatus.CHECKING_FOR_UPDATE);
+            const remotePackage = await new Promise((resolve, reject) => {
+                this.checkForUpdate(resolve, reject, syncOptions.deploymentKey);
+            });
+            if (!remotePackage)
+                return exports.SyncStatus.UP_TO_DATE;
+            if (remotePackage.failedInstall && syncOptions.ignoreFailedUpdates) {
+                CodePushUtil.logMessage("An update is available, but it is being ignored due to have been previously rolled back.");
+                return exports.SyncStatus.UPDATE_IGNORED;
+            }
+            if (syncOptions.updateDialog) {
+                CodePushUtil.logMessage("Awaiting user action.");
+                statusChanged(exports.SyncStatus.AWAITING_USER_ACTION);
+                const dialogOptions = syncOptions.updateDialog;
+                const description = dialogOptions.appendReleaseDescription
+                    ? dialogOptions.descriptionPrefix + remotePackage.description
+                    : "";
+                if (remotePackage.isMandatory) {
+                    await dialog.Dialog.alert({
+                        message: dialogOptions.mandatoryUpdateMessage + description,
+                        title: dialogOptions.updateTitle,
+                        buttonTitle: dialogOptions.mandatoryContinueButtonLabel,
+                    });
                 }
                 else {
-                    if (remotePackage.failedInstall && syncOptions.ignoreFailedUpdates) {
-                        CodePushUtil.logMessage("An update is available, but it is being ignored due to have been previously rolled back.");
-                        syncCallback && syncCallback(null, exports.SyncStatus.UPDATE_IGNORED);
-                    }
-                    else {
-                        if (syncOptions.updateDialog) {
-                            CodePushUtil.logMessage("Awaiting user action.");
-                            syncCallback && syncCallback(null, exports.SyncStatus.AWAITING_USER_ACTION);
-                            const dlgOpts = syncOptions.updateDialog;
-                            if (remotePackage.isMandatory) {
-                                /* Alert user */
-                                const message = dlgOpts.appendReleaseDescription ?
-                                    dlgOpts.mandatoryUpdateMessage + dlgOpts.descriptionPrefix + remotePackage.description :
-                                    dlgOpts.mandatoryUpdateMessage;
-                                await dialog.Dialog.alert({
-                                    message,
-                                    title: dlgOpts.updateTitle,
-                                    buttonTitle: dlgOpts.mandatoryContinueButtonLabel
-                                });
-                                downloadAndInstallUpdate(remotePackage);
-                            }
-                            else {
-                                /* Confirm update with user */
-                                const message = dlgOpts.appendReleaseDescription ?
-                                    dlgOpts.optionalUpdateMessage + dlgOpts.descriptionPrefix + remotePackage.description
-                                    : dlgOpts.optionalUpdateMessage;
-                                const confirmResult = await dialog.Dialog.confirm({
-                                    message,
-                                    title: dlgOpts.updateTitle,
-                                    okButtonTitle: dlgOpts.optionalInstallButtonLabel,
-                                    cancelButtonTitle: dlgOpts.optionalIgnoreButtonLabel
-                                });
-                                if (confirmResult.value === true) {
-                                    /* Install */
-                                    downloadAndInstallUpdate(remotePackage);
-                                }
-                                else {
-                                    /* Cancel */
-                                    CodePushUtil.logMessage("User cancelled the update.");
-                                    syncCallback && syncCallback(null, exports.SyncStatus.UPDATE_IGNORED);
-                                }
-                            }
-                        }
-                        else {
-                            /* No user interaction */
-                            downloadAndInstallUpdate(remotePackage);
-                        }
+                    const confirmation = await dialog.Dialog.confirm({
+                        message: dialogOptions.optionalUpdateMessage + description,
+                        title: dialogOptions.updateTitle,
+                        okButtonTitle: dialogOptions.optionalInstallButtonLabel,
+                        cancelButtonTitle: dialogOptions.optionalIgnoreButtonLabel,
+                    });
+                    if (!confirmation.value) {
+                        CodePushUtil.logMessage("User cancelled the update.");
+                        return exports.SyncStatus.UPDATE_IGNORED;
                     }
                 }
-            };
-            syncCallback && syncCallback(null, exports.SyncStatus.CHECKING_FOR_UPDATE);
-            this.checkForUpdate(onUpdate, onError, syncOptions.deploymentKey);
+            }
+            statusChanged(exports.SyncStatus.DOWNLOADING_PACKAGE);
+            const localPackage = await remotePackage.download(downloadProgress);
+            statusChanged(exports.SyncStatus.INSTALLING_UPDATE);
+            const mode = await localPackage.install(syncOptions);
+            if (mode === exports.InstallMode.ON_NEXT_RESTART) {
+                CodePushUtil.logMessage("Update is installed and will be run on the next app restart.");
+            }
+            else if (mode === exports.InstallMode.ON_NEXT_RESUME) {
+                CodePushUtil.logMessage("Update is installed and will be run when the app resumes and the minimum background duration has elapsed.");
+            }
+            return exports.SyncStatus.UPDATE_INSTALLED;
         }
         /**
          * Returns the default options for the CodePush sync operation.

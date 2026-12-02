@@ -6,7 +6,7 @@
 // Licensed under the MIT license.
 
 import { InstallOptions } from "./installOptions";
-import { registerPlugin } from "@capacitor/core";
+import { PluginListenerHandle, registerPlugin } from "@capacitor/core";
 import { SyncOptions } from "./syncOptions";
 import { SuccessCallback } from "./callbackUtil";
 import { DownloadProgress } from "./package";
@@ -40,6 +40,8 @@ interface NativeHashOptions {
 
 interface NativeInstallOptions extends InstallOptions {
     startLocation: string;
+    packageMetadata?: string;
+    downloadId?: string;
 }
 
 interface NativeUnzipOptions extends InstallOptions {
@@ -71,8 +73,11 @@ export interface NativeCodePushPlugin {
     getAppVersion(): Promise<PluginCallResponse<string>>;
     getNativeBuildTime(): Promise<PluginCallResponse<string>>;
     unzip(options: NativeUnzipOptions): Promise<void>;
+    downloadUpdate(options: { id: string; url: string; progress: boolean }): Promise<PluginCallResponse<string>>;
+    cancelDownload(options: { id: string }): Promise<void>;
     sync(syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): Promise<SyncStatus>;
     addListener(eventName: "codePushStatus", listenerFunc: (info: any) => void): void;
+    addListener(eventName: "codePushDownloadProgress", listenerFunc: (progress: DownloadProgress & { id: string }) => void): Promise<PluginListenerHandle>;
 }
 
 export const CodePush = /*#__PURE__*/ registerPlugin<NativeCodePushPlugin>("CodePush");

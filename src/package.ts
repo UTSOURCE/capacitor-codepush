@@ -45,7 +45,7 @@ export interface IRemotePackage extends IPackage {
     download(downloadProgress?: SuccessCallback<DownloadProgress>): Promise<ILocalPackage>;
 
     /**
-     * Aborts the current download session, previously started with download().
+     * Cancels the active transfer and causes its download() promise to reject with AbortError.
      */
     abortDownload(): Promise<void>;
 }

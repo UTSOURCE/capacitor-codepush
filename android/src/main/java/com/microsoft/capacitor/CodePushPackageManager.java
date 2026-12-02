@@ -30,10 +30,7 @@ public class CodePushPackageManager {
             if (failedUpdateMetadata.packageHash != null) {
                 this.codePushPreferences.saveFailedUpdate(failedUpdateMetadata.packageHash);
             }
-            File failedUpdateDir = new File(this.context.getFilesDir() + failedUpdateMetadata.localPath);
-            if (failedUpdateDir.exists()) {
-                Utilities.deleteEntryRecursively(failedUpdateDir);
-            }
+            deleteDeployment(failedUpdateMetadata);
         }
 
         /* replace the current file with the old one */
@@ -59,10 +56,23 @@ public class CodePushPackageManager {
     public void cleanOldPackage() throws IOException, JSONException {
         CodePushPackageMetadata oldPackageMetadata = this.getOldPackageMetadata();
         if (oldPackageMetadata != null) {
-            File file = new File(this.context.getFilesDir() + oldPackageMetadata.localPath);
-            if (file.exists()) {
-                Utilities.deleteEntryRecursively(file);
+            CodePushPackageMetadata current = getCurrentPackageMetadata();
+            if (current != null && current.localPath != null && !current.localPath.equals(oldPackageMetadata.localPath)) {
+                deleteDeployment(oldPackageMetadata);
             }
+        }
+    }
+
+    private void deleteDeployment(CodePushPackageMetadata metadata) {
+        if (metadata.localPath == null) return;
+        try {
+            File versions = new File(context.getFilesDir(), "codepush/deploy/versions").getCanonicalFile();
+            File deployment = new File(context.getFilesDir(), metadata.localPath).getCanonicalFile();
+            if (versions.equals(deployment.getParentFile()) && deployment.isDirectory()) {
+                Utilities.deleteEntryRecursively(deployment);
+            }
+        } catch (IOException e) {
+            Utilities.logException(e);
         }
     }
 

@@ -13,8 +13,7 @@ export declare enum SyncStatus {
      */
     UP_TO_DATE = 0,
     /**
-     * Result status - an update is available, it has been downloaded, unzipped and copied to the deployment folder.
-     * After the completion of the callback invoked with SyncStatus.UPDATE_INSTALLED, the application will be reloaded with the updated code and resources.
+     * Result status - the native plugin accepted the update and will activate it according to the install mode.
      */
     UPDATE_INSTALLED = 1,
     /**
