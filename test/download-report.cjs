@@ -93,6 +93,25 @@ test('coalesces concurrent ready notifications until the report completes', asyn
     assert.equal(data[receiptKey], undefined);
 });
 
+test('the initial receipt settles and clears storage before download can finish', async () => {
+    const data = storage();
+    let finish;
+    const { sdk } = load(data, callback => { finish = callback; });
+    let downloadFinished = false;
+    const pending = sdk.queueDownloadReport(pkg).then(() => { downloadFinished = true; });
+    await settle();
+    assert.equal(downloadFinished, false);
+    assert.equal(data[receiptKey], '1');
+    finish(null, { statusCode: 200, body: '' });
+    await pending;
+    assert.equal(downloadFinished, true);
+    assert.equal(data[receiptKey], undefined);
+    const restarted = load(data);
+    restarted.sdk.retryDownloadReports();
+    await settle();
+    assert.equal(restarted.requests.length, 0);
+});
+
 test('a malformed receipt does not block valid pending reports', async () => {
     const data = storage();
     data[prefix + 'invalid-json'] = '1';

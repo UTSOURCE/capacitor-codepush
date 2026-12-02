@@ -541,7 +541,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 callback && callback(new Error("An error occured while reporting the download status. " + e));
             }
         }
-        static queueDownloadReport(pkg) {
+        static async queueDownloadReport(pkg) {
             const key = Sdk.downloadReportPrefix + JSON.stringify([pkg.deploymentKey, pkg.label]);
             // Persist before the immediate install can replace this WebView.
             try {
@@ -551,7 +551,9 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 Sdk.reportStatusDownload(pkg, pkg.deploymentKey);
                 return;
             }
-            Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
+            // Finish the first attempt before the caller can replace this WebView.
+            // Otherwise an acknowledged report can be replayed during the reload.
+            await Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
         }
         static retryDownloadReports() {
             let keys;
@@ -656,6 +658,8 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                         const newPackageLocation = LocalPackage.VersionsDir + "/" + this.packageHash;
                         const deploymentResult = await LocalPackage.handleDeployment(newPackageLocation);
                         await this.verifyPackage(deploymentResult);
+                        // Validate the entry point before replacing the stable package metadata.
+                        await CodePush$1.preInstall({ startLocation: deploymentResult.deployDir });
                         this.localPath = deploymentResult.deployDir;
                         this.finishInstall(deploymentResult.deployDir, installOptions, resolve, installError);
                     }
@@ -830,16 +834,8 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                                 }).then(() => { installSuccess && installSuccess(installModeToUse); }, () => { installError && installError(); });
                             }
                         };
-                        var preInstallSuccess = () => {
-                            /* package will be cleaned up after success, on the native side */
-                            invokeSuccessAndInstall();
-                        };
-                        var preInstallFailure = (preInstallError) => {
-                            CodePushUtil.logError("Preinstall failure.", preInstallError);
-                            var error = new Error("An error has occured while installing the package. " + CodePushUtil.getErrorMessage(preInstallError));
-                            installError && installError(error);
-                        };
-                        CodePush$1.preInstall({ startLocation: deployDir }).then(preInstallSuccess, preInstallFailure);
+                        /* package will be cleaned up after success, on the native side */
+                        invokeSuccessAndInstall();
                     }, (writeMetadataError) => {
                         installError && installError(writeMetadataError);
                     });
@@ -1172,7 +1168,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             localPackage.failedInstall = installFailed;
             localPackage.localPath = fullPath;
             CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
-            Sdk.queueDownloadReport(localPackage);
+            await Sdk.queueDownloadReport(localPackage);
             return localPackage;
         }
         /**

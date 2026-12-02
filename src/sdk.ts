@@ -101,7 +101,7 @@ export class Sdk {
         }
     }
 
-    public static queueDownloadReport(pkg: IPackage): void {
+    public static async queueDownloadReport(pkg: IPackage): Promise<void> {
         const key = Sdk.downloadReportPrefix + JSON.stringify([pkg.deploymentKey, pkg.label]);
         // Persist before the immediate install can replace this WebView.
         try {
@@ -110,7 +110,9 @@ export class Sdk {
             Sdk.reportStatusDownload(pkg, pkg.deploymentKey);
             return;
         }
-        Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
+        // Finish the first attempt before the caller can replace this WebView.
+        // Otherwise an acknowledged report can be replayed during the reload.
+        await Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
     }
 
     public static retryDownloadReports(): void {

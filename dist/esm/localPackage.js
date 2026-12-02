@@ -53,6 +53,8 @@ export class LocalPackage extends Package {
                     const newPackageLocation = LocalPackage.VersionsDir + "/" + this.packageHash;
                     const deploymentResult = await LocalPackage.handleDeployment(newPackageLocation);
                     await this.verifyPackage(deploymentResult);
+                    // Validate the entry point before replacing the stable package metadata.
+                    await NativeCodePush.preInstall({ startLocation: deploymentResult.deployDir });
                     this.localPath = deploymentResult.deployDir;
                     this.finishInstall(deploymentResult.deployDir, installOptions, resolve, installError);
                 }
@@ -227,16 +229,8 @@ export class LocalPackage extends Package {
                             }).then(() => { installSuccess && installSuccess(installModeToUse); }, () => { installError && installError(); });
                         }
                     };
-                    var preInstallSuccess = () => {
-                        /* package will be cleaned up after success, on the native side */
-                        invokeSuccessAndInstall();
-                    };
-                    var preInstallFailure = (preInstallError) => {
-                        CodePushUtil.logError("Preinstall failure.", preInstallError);
-                        var error = new Error("An error has occured while installing the package. " + CodePushUtil.getErrorMessage(preInstallError));
-                        installError && installError(error);
-                    };
-                    NativeCodePush.preInstall({ startLocation: deployDir }).then(preInstallSuccess, preInstallFailure);
+                    /* package will be cleaned up after success, on the native side */
+                    invokeSuccessAndInstall();
                 }, (writeMetadataError) => {
                     installError && installError(writeMetadataError);
                 });
