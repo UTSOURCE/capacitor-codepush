@@ -12,6 +12,8 @@ export class Sdk {
 
     private static DefaultAcquisitionManager: AcquisitionManager;
     private static DefaultConfiguration: Configuration;
+    private static readonly downloadReportPrefix = "codepush.pendingDownload.";
+    private static readonly sendingDownloads = new Set<string>();
 
     /**
      * Reads the CodePush configuration and creates an AcquisitionManager instance using it.
@@ -96,6 +98,68 @@ export class Sdk {
             acquisitionManager.reportStatusDownload(pkg, callback);
         } catch (e) {
             callback && callback(new Error("An error occured while reporting the download status. " + e));
+        }
+    }
+
+    public static queueDownloadReport(pkg: IPackage): void {
+        const key = Sdk.downloadReportPrefix + JSON.stringify([pkg.deploymentKey, pkg.label]);
+        // Persist before the immediate install can replace this WebView.
+        try {
+            window.localStorage.setItem(key, "1");
+        } catch {
+            Sdk.reportStatusDownload(pkg, pkg.deploymentKey);
+            return;
+        }
+        Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
+    }
+
+    public static retryDownloadReports(): void {
+        let keys: string[];
+        try {
+            keys = Object.keys(window.localStorage);
+        } catch {
+            // Storage may be unavailable. Download reporting must never block startup.
+            return;
+        }
+        for (const key of keys) {
+            if (!key.startsWith(Sdk.downloadReportPrefix)) continue;
+            try {
+                const receipt: unknown = JSON.parse(key.slice(Sdk.downloadReportPrefix.length));
+                if (Array.isArray(receipt) && receipt.length === 2 &&
+                    receipt.every(value => typeof value === "string" && value.length > 0)) {
+                    Sdk.sendPendingDownload(key, receipt[0], receipt[1]);
+                }
+            } catch {
+                // A malformed receipt must not prevent other reports from being sent.
+            }
+        }
+    }
+
+    private static async sendPendingDownload(key: string, deploymentKey: string, label: string): Promise<void> {
+        if (Sdk.sendingDownloads.has(key)) {
+            return;
+        }
+        Sdk.sendingDownloads.add(key);
+        try {
+            const manager = await Sdk.getAcquisitionManager(deploymentKey, "application/json");
+            // The acquisition SDK reads only label from the package for a download report.
+            const report = {
+                label,
+                deploymentKey,
+                appVersion: Sdk.DefaultConfiguration.appVersion,
+                description: "",
+                packageSize: 0,
+                packageHash: "",
+                isMandatory: false
+            };
+            await new Promise<void>((resolve, reject) => {
+                manager.reportStatusDownload(report, error => error ? reject(error) : resolve());
+            });
+            window.localStorage.removeItem(key);
+        } catch {
+            // The next application-ready notification retries the pending receipt.
+        } finally {
+            Sdk.sendingDownloads.delete(key);
         }
     }
 }

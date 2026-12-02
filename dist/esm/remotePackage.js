@@ -107,7 +107,7 @@ export class RemotePackage extends Package {
         localPackage.failedInstall = installFailed;
         localPackage.localPath = fullPath;
         CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
-        Sdk.reportStatusDownload(localPackage, localPackage.deploymentKey);
+        Sdk.queueDownloadReport(localPackage);
         return localPackage;
     }
     /**

@@ -7,6 +7,8 @@ import { IPackage } from "./package";
 export declare class Sdk {
     private static DefaultAcquisitionManager;
     private static DefaultConfiguration;
+    private static readonly downloadReportPrefix;
+    private static readonly sendingDownloads;
     /**
      * Reads the CodePush configuration and creates an AcquisitionManager instance using it.
      */
@@ -19,4 +21,7 @@ export declare class Sdk {
      * Reports the download status to the CodePush server.
      */
     static reportStatusDownload(pkg: IPackage, deploymentKey?: string, callback?: Callback<void>): Promise<void>;
+    static queueDownloadReport(pkg: IPackage): void;
+    static retryDownloadReports(): void;
+    private static sendPendingDownload;
 }

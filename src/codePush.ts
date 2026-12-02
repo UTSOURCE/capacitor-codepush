@@ -102,6 +102,7 @@ class CodePush implements CodePushCapacitorPlugin {
    * If using sync API, calling this function is not required since sync calls it internally.
    */
   public notifyApplicationReady(): Promise<void> {
+    Sdk.retryDownloadReports();
     return NativeCodePush.notifyApplicationReady();
   }
 

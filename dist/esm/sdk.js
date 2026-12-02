@@ -91,5 +91,72 @@ export class Sdk {
             callback && callback(new Error("An error occured while reporting the download status. " + e));
         }
     }
+    static queueDownloadReport(pkg) {
+        const key = Sdk.downloadReportPrefix + JSON.stringify([pkg.deploymentKey, pkg.label]);
+        // Persist before the immediate install can replace this WebView.
+        try {
+            window.localStorage.setItem(key, "1");
+        }
+        catch (_a) {
+            Sdk.reportStatusDownload(pkg, pkg.deploymentKey);
+            return;
+        }
+        Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
+    }
+    static retryDownloadReports() {
+        let keys;
+        try {
+            keys = Object.keys(window.localStorage);
+        }
+        catch (_a) {
+            // Storage may be unavailable. Download reporting must never block startup.
+            return;
+        }
+        for (const key of keys) {
+            if (!key.startsWith(Sdk.downloadReportPrefix))
+                continue;
+            try {
+                const receipt = JSON.parse(key.slice(Sdk.downloadReportPrefix.length));
+                if (Array.isArray(receipt) && receipt.length === 2 &&
+                    receipt.every(value => typeof value === "string" && value.length > 0)) {
+                    Sdk.sendPendingDownload(key, receipt[0], receipt[1]);
+                }
+            }
+            catch (_b) {
+                // A malformed receipt must not prevent other reports from being sent.
+            }
+        }
+    }
+    static async sendPendingDownload(key, deploymentKey, label) {
+        if (Sdk.sendingDownloads.has(key)) {
+            return;
+        }
+        Sdk.sendingDownloads.add(key);
+        try {
+            const manager = await Sdk.getAcquisitionManager(deploymentKey, "application/json");
+            // The acquisition SDK reads only label from the package for a download report.
+            const report = {
+                label,
+                deploymentKey,
+                appVersion: Sdk.DefaultConfiguration.appVersion,
+                description: "",
+                packageSize: 0,
+                packageHash: "",
+                isMandatory: false
+            };
+            await new Promise((resolve, reject) => {
+                manager.reportStatusDownload(report, error => error ? reject(error) : resolve());
+            });
+            window.localStorage.removeItem(key);
+        }
+        catch (_a) {
+            // The next application-ready notification retries the pending receipt.
+        }
+        finally {
+            Sdk.sendingDownloads.delete(key);
+        }
+    }
 }
+Sdk.downloadReportPrefix = "codepush.pendingDownload.";
+Sdk.sendingDownloads = new Set();
 //# sourceMappingURL=sdk.js.map

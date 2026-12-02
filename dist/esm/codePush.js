@@ -22,6 +22,7 @@ class CodePush {
      * If using sync API, calling this function is not required since sync calls it internally.
      */
     notifyApplicationReady() {
+        Sdk.retryDownloadReports();
         return NativeCodePush.notifyApplicationReady();
     }
     /**
