@@ -79,7 +79,12 @@ final class UpdateDownload {
     private void transfer(URL url, File destination, File part, File tag, Progress progress) throws IOException {
         String saved = part.isFile() && tag.isFile() ? new String(Files.readAllBytes(tag.toPath()), StandardCharsets.UTF_8) : null;
         long offset = saved == null || saved.isEmpty() ? 0 : part.length();
+        transfer(url, destination, part, tag, progress, saved, offset, 0);
+    }
+
+    private void transfer(URL url, File destination, File part, File tag, Progress progress, String saved, long offset, int redirects) throws IOException {
         HttpURLConnection request = (HttpURLConnection) url.openConnection();
+        request.setInstanceFollowRedirects(false);
         connection = request;
         try {
             checkCancelled();
@@ -91,6 +96,15 @@ final class UpdateDownload {
                 request.setRequestProperty("If-Range", saved);
             }
             int status = request.getResponseCode();
+            if (status == 301 || status == 302 || status == 303 || status == 307 || status == 308) {
+                String location = request.getHeaderField("Location");
+                if (location == null || redirects >= 5) throw new IOException("Invalid download redirect.");
+                URL next = new URL(url, location);
+                if (!"https".equals(next.getProtocol())) throw new IOException("HTTPS redirect required.");
+                request.disconnect();
+                transfer(next, destination, part, tag, progress, saved, offset, redirects + 1);
+                return;
+            }
             long total = request.getContentLengthLong();
             if (status == 206) {
                 Matcher range = CONTENT_RANGE.matcher(String.valueOf(request.getHeaderField("Content-Range")));

@@ -118,23 +118,7 @@ export class FileUtil {
         await Filesystem.rmdir({ directory: Directory.Data, path, recursive: true }).then(() => null);
     }
 
-    /**
-     * Deletes a given set of files from a directory.
-     */
-    public static async deleteEntriesFromDataDirectory(dirPath: string, filesToDelete: string[]): Promise<void> {
-        for (const file of filesToDelete) {
-            const path = dirPath + "/" + file;
-            const fileExists = await FileUtil.fileExists(Directory.Data, path);
-            if (!fileExists) continue;
 
-            try {
-                await Filesystem.deleteFile({ directory: Directory.Data, path });
-            } catch (error) {
-                /* If delete fails, silently continue */
-                console.log("Could not delete file: " + path);
-            }
-        }
-    }
 
     /**
      * Writes a string to a file.

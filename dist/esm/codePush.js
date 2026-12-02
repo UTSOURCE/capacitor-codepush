@@ -22,8 +22,12 @@ class CodePush {
      * If using sync API, calling this function is not required since sync calls it internally.
      */
     notifyApplicationReady() {
+        var _a, _b, _c;
         Sdk.retryDownloadReports();
-        return NativeCodePush.notifyApplicationReady();
+        const entry = (_b = (_a = globalThis.performance) === null || _a === void 0 ? void 0 : _a.getEntriesByType) === null || _b === void 0 ? void 0 : _b.call(_a, "navigation")[0];
+        const address = (entry === null || entry === void 0 ? void 0 : entry.name) || ((_c = globalThis.location) === null || _c === void 0 ? void 0 : _c.href);
+        const navigation = address ? new URL(address).searchParams.get("codePushNavigation") : null;
+        return NativeCodePush.notifyApplicationReady({ navigation: navigation || undefined });
     }
     /**
      * Reloads the application. If there is a pending update package installed using ON_NEXT_RESTART or ON_NEXT_RESUME modes, the update
@@ -39,6 +43,7 @@ class CodePush {
     reportStatus(status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey) {
         if (((!label && appVersion === lastVersionLabelOrAppVersion) || label === lastVersionLabelOrAppVersion)
             && deploymentKey === lastVersionDeploymentKey) {
+            void NativeCodePush.reportSucceeded({ statusReport: { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey } });
             // No-op since the new appVersion and label is exactly the same as the previous
             // (the app might have been updated via a direct or HockeyApp deployment).
             return;
@@ -63,11 +68,11 @@ class CodePush {
                 lastVersionDeploymentKey
             };
             if (error) {
-                CodePushUtil.logError(`An error occurred while reporting status: ${JSON.stringify(reportArgs)}`, error);
+                CodePushUtil.logError("Deployment status report failed.", error);
                 NativeCodePush.reportFailed({ statusReport: reportArgs });
             }
             else {
-                CodePushUtil.logMessage(`Reported status: ${JSON.stringify(reportArgs)}`);
+                CodePushUtil.logMessage("Deployment status reported.");
                 NativeCodePush.reportSucceeded({ statusReport: reportArgs });
             }
         };
@@ -154,7 +159,7 @@ class CodePush {
                             result.packageHash = remotePackage.packageHash;
                             result.packageSize = remotePackage.packageSize;
                             result.failedInstall = installFailed;
-                            CodePushUtil.logMessage("An update is available. " + JSON.stringify(result));
+                            CodePushUtil.logMessage("An update is available.");
                             querySuccess && querySuccess(result);
                         }
                     }
@@ -244,6 +249,7 @@ class CodePush {
         }
         catch (error) {
             CodePushUtil.logError("An error occurred during sync.", error);
+            statusChanged(SyncStatus.ERROR);
             notify(syncOptions === null || syncOptions === void 0 ? void 0 : syncOptions.onSyncError, error);
             throw error;
         }
@@ -265,6 +271,12 @@ class CodePush {
     async syncInternal(statusChanged, syncOptions, downloadProgress) {
         /* No options were specified, use default */
         const defaultSyncOptions = this.getDefaultSyncOptions();
+        if (syncOptions) {
+            syncOptions = Object.assign({}, syncOptions);
+            if (typeof syncOptions.updateDialog === "object" && syncOptions.updateDialog) {
+                syncOptions.updateDialog = Object.assign({}, syncOptions.updateDialog);
+            }
+        }
         if (!syncOptions) {
             syncOptions = defaultSyncOptions;
         }

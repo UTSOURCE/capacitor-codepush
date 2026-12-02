@@ -1,7 +1,7 @@
 package com.microsoft.capacitor;
 
 import android.content.pm.PackageManager;
-import android.os.AsyncTask;
+
 import android.util.Base64;
 import android.webkit.WebView;
 
@@ -53,6 +53,37 @@ public class CodePush extends Plugin {
     private boolean didUpdate = false;
     private boolean didStartApp = false;
     private boolean activationFailed;
+    private volatile String navigation;
+    private static final ExecutorService fileExecutor = Executors.newFixedThreadPool(2);
+
+    @PluginMethod
+    public void mergeDiff(PluginCall call) {
+        CodePushPackageMetadata baseline = codePushPackageManager.getPendingInstall() == null
+            ? codePushPackageManager.getCurrentPackageMetadata() : codePushPackageManager.getOldPackageMetadata();
+        fileExecutor.execute(() -> {
+            try {
+                DiffMerge.prepare(getContext().getFilesDir().toPath(), getContext().getAssets(),
+                    call.getString("candidate"), baseline == null ? null : baseline.localPath, call.getArray("deletedFiles"));
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("Could not prepare differential update.", e);
+            }
+        });
+    }
+
+    private void showDeployment(String location) {
+        if (!codePushPackageManager.installNeedsConfirmation()) {
+            navigation = null;
+            bridge.setServerBasePath(getBasePathForPackage(location));
+            return;
+        }
+        String token = java.util.UUID.randomUUID().toString();
+        navigation = token;
+        String url = android.net.Uri.parse(bridge.getAppUrl()).buildUpon()
+            .appendQueryParameter("codePushNavigation", token).build().toString();
+        bridge.getLocalServer().hostFiles(getBasePathForPackage(location));
+        bridge.getWebView().post(() -> bridge.getWebView().loadUrl(url));
+    }
     private long lastPausedTimeMs = 0;
 
     @Override
@@ -95,46 +126,41 @@ public class CodePush extends Plugin {
 
     @PluginMethod()
     public void decodeSignature(final PluginCall call) {
-        new AsyncTask<Void, Void, Void>() {
-            @Override
-            protected Void doInBackground(Void... voids) {
+        fileExecutor.execute(() -> {
+            try {
+                // TODO: fix client
+                String stringPublicKey = call.getString("publicKey");
+
+                final PublicKey publicKey;
                 try {
-                    // TODO: fix client
-                    String stringPublicKey = call.getString("publicKey");
-
-                    final PublicKey publicKey;
-                    try {
-                        publicKey = parsePublicKey(stringPublicKey);
-                    } catch (CodePushException e) {
-                        call.reject("Error occurred while creating the a public key" + e.getMessage());
-                        return null;
-                    }
-
-                    // TODO: fix client
-                    final String signature = call.getString("signature");
-
-                    final Map<String, Object> claims;
-                    try {
-                        claims = verifyAndDecodeJWT(signature, publicKey);
-                    } catch (CodePushException e) {
-                        call.reject("The update could not be verified because it was not signed by a trusted party. " + e.getMessage());
-                        return null;
-                    }
-
-                    final String contentHash = (String) claims.get("contentHash");
-                    if (contentHash == null) {
-                        call.reject("The update could not be verified because the signature did not specify a content hash.");
-                        return null;
-                    }
-                    call.resolve(jsObjectValue(contentHash));
-
-                } catch (Exception e) {
-                    call.reject("Unknown error occurred during signature decoding. " + e.getMessage());
+                    publicKey = parsePublicKey(stringPublicKey);
+                } catch (CodePushException e) {
+                    call.reject("Error occurred while creating the a public key" + e.getMessage());
+                    return;
                 }
 
-                return null;
+                // TODO: fix client
+                final String signature = call.getString("signature");
+
+                final Map<String, Object> claims;
+                try {
+                    claims = verifyAndDecodeJWT(signature, publicKey);
+                } catch (CodePushException e) {
+                    call.reject("The update could not be verified because it was not signed by a trusted party. " + e.getMessage());
+                    return;
+                }
+
+                final String contentHash = (String) claims.get("contentHash");
+                if (contentHash == null) {
+                    call.reject("The update could not be verified because the signature did not specify a content hash.");
+                    return;
+                }
+                call.resolve(jsObjectValue(contentHash));
+
+            } catch (Exception e) {
+                call.reject("Unknown error occurred during signature decoding. " + e.getMessage());
             }
-        }.execute();
+        });
     }
 
     private PublicKey parsePublicKey(String stringPublicKey) throws CodePushException {
@@ -159,7 +185,7 @@ public class CodePush extends Plugin {
             JWSVerifier verifier = new RSASSAVerifier((RSAPublicKey) publicKey);
             if (signedJWT.verify(verifier)) {
                 Map<String, Object> claims = signedJWT.getJWTClaimsSet().getClaims();
-                Utilities.logMessage("JWT verification succeeded, payload content: " + claims.toString());
+                Utilities.logMessage("JWT signature verified.");
                 return claims;
             }
             throw new CodePushException("JWT verification failed: wrong signature");
@@ -172,20 +198,15 @@ public class CodePush extends Plugin {
     public void getBinaryHash(final PluginCall call) {
         String cachedBinaryHash = codePushPackageManager.getCachedBinaryHash();
         if (cachedBinaryHash == null) {
-            new AsyncTask<Void, Void, Void>() {
-                @Override
-                protected Void doInBackground(Void... params) {
-                    try {
-                        String binaryHash = UpdateHashUtils.getBinaryHash(getActivity());
-                        codePushPackageManager.saveBinaryHash(binaryHash);
-                        call.resolve(jsObjectValue(binaryHash));
-                    } catch (Exception e) {
-                        call.reject("An error occurred when trying to get the hash of the binary contents. " + e.getMessage());
-                    }
-
-                    return null;
+            fileExecutor.execute(() -> {
+                try {
+                    String binaryHash = UpdateHashUtils.getBinaryHash(getActivity());
+                    codePushPackageManager.saveBinaryHash(binaryHash);
+                    call.resolve(jsObjectValue(binaryHash));
+                } catch (Exception e) {
+                    call.reject("An error occurred when trying to get the hash of the binary contents. " + e.getMessage());
                 }
-            }.execute();
+            });
         } else {
             call.resolve(jsObjectValue(cachedBinaryHash));
         }
@@ -214,39 +235,29 @@ public class CodePush extends Plugin {
 
     @PluginMethod()
     public void getPackageHash(final PluginCall call) {
-        new AsyncTask<Void, Void, Void>() {
-            @Override
-            protected Void doInBackground(Void... params) {
-                try {
-                    // TODO: fix client side
-                    String binaryHash = UpdateHashUtils.getHashForPath(getActivity(), call.getString("path") + "/public");
-                    call.resolve(jsObjectValue(binaryHash));
-                } catch (Exception e) {
-                    call.reject("An error occurred when trying to get the hash of the binary contents. " + e.getMessage());
-                }
-
-                return null;
+        fileExecutor.execute(() -> {
+            try {
+                // TODO: fix client side
+                String binaryHash = UpdateHashUtils.getHashForPath(getActivity(), call.getString("path") + "/public");
+                call.resolve(jsObjectValue(binaryHash));
+            } catch (Exception e) {
+                call.reject("An error occurred when trying to get the hash of the binary contents. " + e.getMessage());
             }
-        }.execute();
+        });
     }
 
     @PluginMethod()
     public void unzip(final PluginCall call) {
-        new AsyncTask<Void, Void, Void>() {
-            @Override
-            protected Void doInBackground(Void... params) {
-                try {
-                    File zipFile = new File(new URI(call.getString("zipFile")));
-                    File targetDirectory = new File(new URI(call.getString("targetDirectory")));
-                    Utilities.unzip(zipFile, targetDirectory);
-                    call.resolve();
-                } catch (Exception e) {
-                    call.reject("An error occurred when trying to unzip package. " + e.getMessage());
-                }
-
-                return null;
+        fileExecutor.execute(() -> {
+            try {
+                File zipFile = new File(new URI(call.getString("zipFile")));
+                File targetDirectory = new File(new URI(call.getString("targetDirectory")));
+                Utilities.unzip(zipFile, targetDirectory);
+                call.resolve();
+            } catch (Exception e) {
+                call.reject("An error occurred when trying to unzip package. " + e.getMessage());
             }
-        }.execute();
+        });
     }
 
     @PluginMethod()
@@ -257,6 +268,10 @@ public class CodePush extends Plugin {
         }
         boolean awaitingConfirmation = this.codePushPackageManager.installNeedsConfirmation();
         if (awaitingConfirmation) {
+            if (navigation == null || !navigation.equals(call.getString("navigation"))) {
+                call.reject("The running document does not own this update.");
+                return;
+            }
             try {
                 codePushPackageManager.transition(true);
             } catch (Exception e) {
@@ -269,7 +284,7 @@ public class CodePush extends Plugin {
             this.codePushPackageManager.saveBinaryFirstRunFlag();
             try {
                 String appVersion = Utilities.getAppVersionName(bridge.getContext());
-                codePushReportingManager.reportStatus(new StatusReport(ReportingStatus.STORE_VERSION, null, appVersion, getConfig().getString(DEPLOYMENT_KEY_PREFERENCE)), bridge.getWebView());
+                codePushReportingManager.saveFailedReport(new StatusReport(ReportingStatus.STORE_VERSION, null, appVersion, getConfig().getString(DEPLOYMENT_KEY_PREFERENCE)));
             } catch (PackageManager.NameNotFoundException e) {
                 // Should not happen unless the appVersion is not specified, in which case we can't report anything anyway.
                 e.printStackTrace();
@@ -277,15 +292,13 @@ public class CodePush extends Plugin {
         } else if (awaitingConfirmation) {
             // Report CodePush update installation that has not been confirmed yet
             CodePushPackageMetadata currentMetadata = this.codePushPackageManager.getCurrentPackageMetadata();
-            codePushReportingManager.reportStatus(new StatusReport(ReportingStatus.UPDATE_CONFIRMED, currentMetadata.label, currentMetadata.appVersion, currentMetadata.deploymentKey), bridge.getWebView());
+            codePushReportingManager.saveFailedReport(new StatusReport(ReportingStatus.UPDATE_CONFIRMED, currentMetadata.label, currentMetadata.appVersion, currentMetadata.deploymentKey));
         } else if (rollbackStatusReport != null) {
-            // Report a CodePush update that has been rolled back
-            codePushReportingManager.reportStatus(rollbackStatusReport, bridge.getWebView());
+            codePushReportingManager.saveFailedReport(rollbackStatusReport);
             rollbackStatusReport = null;
-        } else if (codePushReportingManager.hasFailedReport()) {
-            // Previous status report failed, so try it again
-            codePushReportingManager.reportStatus(codePushReportingManager.getAndClearFailedReport(), bridge.getWebView());
         }
+        codePushReportingManager.flush(bridge.getWebView());
+
 
         // Mark the update as confirmed and not requiring a rollback
         if (awaitingConfirmation) {
@@ -361,7 +374,7 @@ public class CodePush extends Plugin {
             File archive = getDownloadArchive(call.getString("downloadId"));
             if (archive != null) archive.delete();
             call.resolve();
-            if (immediate) bridge.setServerBasePath(getBasePathForPackage(startLocation));
+            if (immediate) showDeployment(startLocation);
         } catch (Exception e) {
             call.reject("Could not read webview URL: " + e.getMessage());
         }
@@ -384,7 +397,7 @@ public class CodePush extends Plugin {
             call.reject("Invalid update download URL.");
             return;
         }
-        if (archive == null || url.getHost().isEmpty() || !("https".equals(url.getProtocol()) || "http".equals(url.getProtocol()))) {
+        if (archive == null || url.getHost().isEmpty() || !"https".equals(url.getProtocol())) {
             call.reject("Invalid update download request.");
             return;
         }
@@ -499,7 +512,7 @@ public class CodePush extends Plugin {
         }
     }
 
-    private void clearDeploymentsIfBinaryUpdated() {
+    private boolean clearDeploymentsIfBinaryUpdated() {
         /* check if we have a deployed package already */
         CodePushPackageMetadata deployedPackageMetadata = this.codePushPackageManager.getCurrentPackageMetadata();
         if (deployedPackageMetadata != null) {
@@ -518,7 +531,7 @@ public class CodePush extends Plugin {
                 String currentAppTimeStamp = String.valueOf(nativeBuildTime);
                 if (!currentAppTimeStamp.equals(deployedPackageTimeStamp) ||
                         !(applicationVersion.equals(deployedPackageVersion))) {
-                    this.codePushPackageManager.cleanDeployments();
+                    if (!this.codePushPackageManager.cleanDeployments()) return false;
                     this.codePushPackageManager.clearFailedUpdates();
                     this.codePushPackageManager.clearPendingInstall();
                     this.codePushPackageManager.clearInstallNeedsConfirmation();
@@ -526,6 +539,7 @@ public class CodePush extends Plugin {
                 }
             }
         }
+        return true;
     }
 
     private void navigateToLocalDeploymentIfExists() {
@@ -535,15 +549,23 @@ public class CodePush extends Plugin {
             // Validate the start page before switching from bundled assets to the downloaded deployment.
             File startPage = this.getStartPageForPackage(deployedPackageMetadata.localPath);
             if (startPage == null) {
+                if (codePushPackageManager.installNeedsConfirmation() && handleUnconfirmedInstall()) {
+                    CodePushPackageMetadata previous = codePushPackageManager.getCurrentPackageMetadata();
+                    if (previous != null && getStartPageForPackage(previous.localPath) != null) {
+                        showDeployment(previous.localPath);
+                        return;
+                    }
+                }
                 Utilities.logMessage("CodePush deployment is invalid, falling back to bundled assets: " + deployedPackageMetadata.localPath);
-                this.codePushPackageManager.cleanDeployments();
+                activationFailed = !this.codePushPackageManager.cleanDeployments();
+                bridge.setServerAssetPath("public");
                 this.codePushPackageManager.clearFailedUpdates();
                 this.codePushPackageManager.clearPendingInstall();
                 this.codePushPackageManager.clearInstallNeedsConfirmation();
                 this.codePushPackageManager.clearBinaryFirstRunFlag();
                 return;
             }
-            this.bridge.setServerBasePath(this.getBasePathForPackage(deployedPackageMetadata.localPath));
+            showDeployment(deployedPackageMetadata.localPath);
         }
     }
 
@@ -607,6 +629,7 @@ public class CodePush extends Plugin {
             }
             if (currentMetadata != null) {
                 rollbackStatusReport = new StatusReport(ReportingStatus.UPDATE_ROLLED_BACK, currentMetadata.label, currentMetadata.appVersion, currentMetadata.deploymentKey);
+                codePushReportingManager.saveFailedReport(rollbackStatusReport);
             }
         }
         return true;
@@ -627,7 +650,7 @@ public class CodePush extends Plugin {
     private File getStartPageForPackage(String packageLocation) {
         if (packageLocation != null) {
             File startPage = new File(this.bridge.getContext().getFilesDir() + "/" + packageLocation, "public/index.html");
-            if (startPage.exists()) {
+            if (startPage.isFile()) {
                 return startPage;
             }
         }
@@ -679,10 +702,15 @@ public class CodePush extends Plugin {
      */
     @Override
     public void handleOnStart() {
-        clearDeploymentsIfBinaryUpdated();
+        if (!clearDeploymentsIfBinaryUpdated()) {
+            activationFailed = true;
+            bridge.setServerAssetPath("public");
+            return;
+        }
         if (!didStartApp) {
             /* The application was just started. */
             didStartApp = true;
+            codePushPackageManager.pruneUnreferencedVersions();
             InstallOptions pendingInstall = this.codePushPackageManager.getPendingInstall();
 
             /* Revert to the previous version if the install is not confirmed and no update is pending. */
@@ -701,7 +729,7 @@ public class CodePush extends Plugin {
                 activationFailed = !activatePending();
                 if (!activationFailed) navigateToLocalDeploymentIfExists();
             } else if (codePushReportingManager.hasFailedReport()) {
-                codePushReportingManager.reportStatus(codePushReportingManager.getAndClearFailedReport(), bridge.getWebView());
+                codePushReportingManager.flush(bridge.getWebView());
             }
         }
     }

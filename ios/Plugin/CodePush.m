@@ -61,6 +61,7 @@
 @property(nonatomic, strong) NSURLSession *downloadSession;
 @property(nonatomic, strong) NSMutableDictionary<NSString *, CodePushDownload *> *downloads;
 @property(nonatomic) BOOL activationFailed;
+@property(atomic, copy) NSString *navigation;
 
 - (void)setServerBasePath:(NSString *)serverPath;
 - (NSURL *)downloadArchive:(NSString *)identifier;
@@ -84,22 +85,23 @@ NSString *const PublicKeyPreference = @"IOS_PUBLIC_KEY";
 StatusReport *rollbackStatusReport = nil;
 
 - (void)getBinaryHash:(CAPPluginCall *)call {
-  NSString *binaryHash = [CodePushPackageManager getCachedBinaryHash];
-  if (binaryHash) {
-    [call resolve:@{@"value" : binaryHash}];
-  } else {
-    NSError *error;
-    binaryHash = [UpdateHashUtils getBinaryHash:&error];
-    if (error) {
-      [call reject:
-                @"An error occurred when trying to get the hash of the binary "
-                 @"contents. ":nil:error:@{}];
-    } else {
-      [CodePushPackageManager saveBinaryHash:binaryHash];
-      [call resolve:@{@"value" : binaryHash}];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSString *stamp = [Utilities getApplicationTimestamp];
+    NSString *build = [NSString stringWithFormat:@"%@/%@/%@", [Utilities getApplicationVersion],
+                       [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"], stamp];
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    NSDictionary *cache = [prefs dictionaryForKey:@"CodePushBinaryHashV2"];
+    NSString *hash = stamp && [cache[@"build"] isEqual:build] ? cache[@"hash"] : nil;
+    NSError *error = nil;
+    if (!hash) {
+      hash = [UpdateHashUtils getBinaryHash:&error];
+      if (hash && !error && stamp) [prefs setObject:@{@"build": build, @"hash": hash} forKey:@"CodePushBinaryHashV2"];
     }
-  }
+    if (error || !hash) [call reject:@"Could not compute the binary hash." :nil :error :@{}];
+    else [call resolve:@{@"value": hash}];
+  });
 }
+
 
 - (void)getPackageHash:(CAPPluginCall *)call {
   NSString *path = [self getString:call field:@"path" defaultValue:nil];
@@ -110,18 +112,15 @@ StatusReport *rollbackStatusReport = nil;
                                                  NSUserDomainMask, YES)[0]
         stringByAppendingPathComponent:path]
         stringByAppendingPathComponent:@"public"];
-    NSError *error;
-    NSString *hash = [UpdateHashUtils getHashForPath:path error:&error];
-    if (error) {
-      [call reject:[NSString stringWithFormat:@"An error occured when trying "
-                                              @"to get the hash of %@. %@",
-                                              path, error.description
-      ]:nil:error:@{}];
-    } else {
-      [call resolve:@{@"value" : hash}];
-    }
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      NSError *error = nil;
+      NSString *hash = [UpdateHashUtils getHashForPath:path error:&error];
+      if (error || !hash) [call reject:@"Could not compute the update hash." :nil :error :@{}];
+      else [call resolve:@{@"value": hash}];
+    });
   }
 }
+
 
 - (void)getPublicKey:(CAPPluginCall *)call {
   NSString *publicKey = [[self getConfig] getString:PublicKeyPreference :nil];
@@ -159,8 +158,7 @@ StatusReport *rollbackStatusReport = nil;
       [JWTDecodingBuilder decodeMessage:jwt].addHolder(verifyDataHolder);
   JWTCodingResultType *verifyResult = verifyBuilder.result;
   if (verifyResult.successResult) {
-    NSLog(@"JWT signature verification succeeded, payload content:  %@",
-          verifyResult.successResult.payload);
+    NSLog(@"JWT signature verified.");
     [call resolve:@{
       @"value" : verifyResult.successResult.payload[@"contentHash"]
     }];
@@ -183,6 +181,7 @@ StatusReport *rollbackStatusReport = nil;
                                     andLabel:currentMetadata.label
                                andAppVersion:currentMetadata.appVersion
                             andDeploymentKey:currentMetadata.deploymentKey];
+    if (currentMetadata) [CodePushReportingManager saveFailedReport:rollbackStatusReport];
   }
   return YES;
 }
@@ -190,6 +189,10 @@ StatusReport *rollbackStatusReport = nil;
 - (void)notifyApplicationReady:(CAPPluginCall *)call {
   BOOL awaitingConfirmation = [CodePushPackageManager installNeedsConfirmation];
   NSError *error;
+  if (awaitingConfirmation && (!self.navigation || ![self.navigation isEqualToString:call.options[@"navigation"]])) {
+    [call reject:@"The running document does not own this update." :nil :nil :@{}];
+    return;
+  }
   if (self.activationFailed || (awaitingConfirmation && ![CodePushPackageManager transitionToConfirmed:YES error:&error])) {
     [call reject:@"Could not confirm the update." :nil :error :@{}];
     return;
@@ -204,8 +207,7 @@ StatusReport *rollbackStatusReport = nil;
                                     andLabel:nil
                                andAppVersion:appVersion
                             andDeploymentKey:deploymentKey];
-    [CodePushReportingManager reportStatus:statusReport
-                               withWebView:self.webView];
+    [CodePushReportingManager saveFailedReport:statusReport];
   } else if (awaitingConfirmation) {
     // Report CodePush update installation that has not been confirmed yet
     CodePushPackageMetadata *currentMetadata =
@@ -215,19 +217,13 @@ StatusReport *rollbackStatusReport = nil;
                                     andLabel:currentMetadata.label
                                andAppVersion:currentMetadata.appVersion
                             andDeploymentKey:currentMetadata.deploymentKey];
-    [CodePushReportingManager reportStatus:statusReport
-                               withWebView:self.webView];
+    [CodePushReportingManager saveFailedReport:statusReport];
   } else if (rollbackStatusReport) {
-    // Report a CodePush update that rolled back
-    [CodePushReportingManager reportStatus:rollbackStatusReport
-                               withWebView:self.webView];
+    [CodePushReportingManager saveFailedReport:rollbackStatusReport];
     rollbackStatusReport = nil;
-  } else if ([CodePushReportingManager hasFailedReport]) {
-    // Previous status report failed, so try it again
-    [CodePushReportingManager
-        reportStatus:[CodePushReportingManager getAndClearFailedReport]
-         withWebView:self.webView];
   }
+  [CodePushReportingManager flush:self.webView];
+
 
   // Mark the update as confirmed and not requiring a rollback
   if (awaitingConfirmation) {
@@ -321,7 +317,7 @@ StatusReport *rollbackStatusReport = nil;
   NSURL *archive = [self downloadArchive:identifier];
   NSString *address = [call.options objectForKey:@"url"];
   NSURL *url = [address isKindOfClass:[NSString class]] ? [NSURL URLWithString:address] : nil;
-  if (!archive || !url.host || !([url.scheme isEqualToString:@"https"] || [url.scheme isEqualToString:@"http"])) {
+  if (!archive || !url.host || ![url.scheme.lowercaseString isEqualToString:@"https"]) {
     [call reject:@"Invalid update download request." :nil :nil :@{}];
     return;
   }
@@ -380,6 +376,12 @@ StatusReport *rollbackStatusReport = nil;
     }
   }
   [call resolve];
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task
+    willPerformHTTPRedirection:(NSHTTPURLResponse *)response newRequest:(NSURLRequest *)request
+    completionHandler:(void (^)(NSURLRequest *))completionHandler {
+  completionHandler([request.URL.scheme.lowercaseString isEqualToString:@"https"] ? request : nil);
 }
 
 - (CodePushDownload *)downloadForTask:(NSURLSessionTask *)task {
@@ -510,7 +512,30 @@ StatusReport *rollbackStatusReport = nil;
   [CodePushPackageManager markInstallNeedsConfirmation];
 }
 
+- (void)mergeDiff:(CAPPluginCall *)call {
+  NSString *candidate = [self getString:call field:@"candidate" defaultValue:nil];
+  NSArray *removed = call.options[@"deletedFiles"];
+  if (!candidate || ![removed isKindOfClass:NSArray.class]) { [call reject:@"Invalid differential update." :nil :nil :@{}]; return; }
+  for (id value in removed) if (![value isKindOfClass:NSString.class]) { [call reject:@"Invalid deletion list." :nil :nil :@{}]; return; }
+  CodePushPackageMetadata *base = [CodePushPackageManager getPendingInstall] ?
+      [CodePushPackageManager getOldPackageMetadata] : [CodePushPackageManager getCurrentPackageMetadata];
+  NSURL *data = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask].firstObject;
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    NSError *error = nil;
+    if ([ZipHelper mergeIn:data candidate:candidate baseline:base.localPath removed:removed error:&error]) [call resolve];
+    else [call reject:@"Could not prepare differential update." :nil :error :@{}];
+  });
+}
+
 - (BOOL)activatePending {
+  CodePushPackageMetadata *current = [CodePushPackageManager getCurrentPackageMetadata];
+  if (![self getStartPageURLForLocalPackage:current.localPath]) {
+    self.navigation = nil;
+    self.activationFailed = ![CodePushPackageManager revertToPreviousVersion:nil];
+    CodePushPackageMetadata *previous = [CodePushPackageManager getCurrentPackageMetadata];
+    if (self.activationFailed || ![self loadPackage:previous.localPath]) [self loadStoreVersion];
+    return NO;
+  }
   self.activationFailed = ![CodePushPackageManager transitionToConfirmed:NO error:nil];
   if (!self.activationFailed) didUpdate = YES;
   return !self.activationFailed;
@@ -586,7 +611,7 @@ StatusReport *rollbackStatusReport = nil;
   [[NSNotificationCenter defaultCenter] removeObserver:self];
 }
 
-- (void)clearDeploymentsIfBinaryUpdated {
+- (BOOL)clearDeploymentsIfBinaryUpdated {
   // check if we have a deployed package
   CodePushPackageMetadata *deployedPackageMetadata =
       [CodePushPackageManager getCurrentPackageMetadata];
@@ -604,7 +629,7 @@ StatusReport *rollbackStatusReport = nil;
               isEqualToString:applicationBuildTime] ||
           ![deployedPackageVersion isEqualToString:applicationVersion]) {
         // package version is incompatible with installed native version
-        [CodePushPackageManager cleanDeployments];
+        if (![CodePushPackageManager cleanDeployments]) return NO;
         [CodePushPackageManager clearFailedUpdates];
         [CodePushPackageManager clearPendingInstall];
         [CodePushPackageManager clearInstallNeedsConfirmation];
@@ -612,6 +637,7 @@ StatusReport *rollbackStatusReport = nil;
       }
     }
   }
+  return YES;
 }
 
 - (void)navigateToLocalDeploymentIfExists {
@@ -624,7 +650,12 @@ StatusReport *rollbackStatusReport = nil;
 
 - (void)load {
   // register for "on resume", "on pause" notifications
-  [self clearDeploymentsIfBinaryUpdated];
+  if (![self clearDeploymentsIfBinaryUpdated]) {
+    self.activationFailed = YES;
+    [self loadStoreVersion];
+    return;
+  }
+  [CodePushPackageManager pruneUnreferencedVersions];
   [[NSNotificationCenter defaultCenter]
       addObserver:self
          selector:@selector(applicationWillEnterForeground)
@@ -636,7 +667,8 @@ StatusReport *rollbackStatusReport = nil;
              name:UIApplicationWillResignActiveNotification
            object:nil];
   InstallOptions *pendingInstall = [CodePushPackageManager getPendingInstall];
-  self.activationFailed = !(pendingInstall ? [self activatePending] : [self handleUnconfirmedInstall]);
+  if (pendingInstall && ![self activatePending]) return;
+  self.activationFailed = !pendingInstall && ![self handleUnconfirmedInstall];
   if (self.activationFailed || (rollbackStatusReport && ![CodePushPackageManager getCurrentPackageMetadata])) {
     [self loadStoreVersion];
   } else {
@@ -658,9 +690,7 @@ StatusReport *rollbackStatusReport = nil;
       if ([self activatePending]) [self loadPackage:deployedPackageMetadata.localPath];
     }
   } else if ([CodePushReportingManager hasFailedReport]) {
-    [CodePushReportingManager
-        reportStatus:[CodePushReportingManager getAndClearFailedReport]
-         withWebView:self.webView];
+    [CodePushReportingManager flush:self.webView];
   }
 }
 
@@ -696,9 +726,14 @@ StatusReport *rollbackStatusReport = nil;
   [urlPathComponents removeLastObject];
   NSString *serverBasePath = [urlPathComponents componentsJoinedByString:@"/"];
 
+  NSString *target = [self getStartPageURLForLocalPackage:[CodePushPackageManager getCurrentPackageMetadata].localPath].path;
+  NSString *token = [CodePushPackageManager installNeedsConfirmation] && [target isEqual:serverPath] ? NSUUID.UUID.UUIDString : nil;
+  self.navigation = token;
   dispatch_async(dispatch_get_main_queue(), ^{
-    [(CAPBridgeViewController *)self.bridge.viewController
-        setServerBasePathWithPath:serverBasePath];
+    [self.bridge setServerBasePath:serverBasePath];
+    NSURLComponents *url = [NSURLComponents componentsWithURL:self.bridge.config.serverURL resolvingAgainstBaseURL:NO];
+    if (token) url.queryItems = [(url.queryItems ?: @[]) arrayByAddingObject:[NSURLQueryItem queryItemWithName:@"codePushNavigation" value:token]];
+    [self.webView loadRequest:[NSURLRequest requestWithURL:url.URL]];
   });
 }
 
@@ -729,8 +764,8 @@ StatusReport *rollbackStatusReport = nil;
         @[ libraryLocation, packageLocation, @"public/index.html" ];
     NSString *realStartPageLocation =
         [NSString pathWithComponents:realLocationArray];
-    if ([[NSFileManager defaultManager]
-            fileExistsAtPath:realStartPageLocation]) {
+    BOOL directory = NO;
+    if ([[NSFileManager defaultManager] fileExistsAtPath:realStartPageLocation isDirectory:&directory] && !directory) {
       // Fixes WKWebView unable to load start page from CodePush update
       // directory
       NSString *scheme = [self getAppScheme];

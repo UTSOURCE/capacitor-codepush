@@ -38,12 +38,22 @@ public class CodePushPreferences {
 
     public String getCachedBinaryHash() {
         SharedPreferences preferences = context.getSharedPreferences(CodePushPreferences.BINARY_HASH_PREFERENCE, Context.MODE_PRIVATE);
-        return preferences.getString(CodePushPreferences.BINARY_HASH_PREFERENCE_KEY, null);
+        String build = binaryBuild();
+        return build != null && build.equals(preferences.getString("build", null))
+            ? preferences.getString(BINARY_HASH_PREFERENCE_KEY, null) : null;
+    }
+
+    private String binaryBuild() {
+        try {
+            android.content.pm.PackageInfo info = context.getPackageManager().getPackageInfo(context.getPackageName(), 0);
+            return info.versionName + ":" + info.lastUpdateTime;
+        } catch (android.content.pm.PackageManager.NameNotFoundException e) { return null; }
     }
 
     public void saveBinaryHash(String binaryHash) {
         SharedPreferences preferences = context.getSharedPreferences(CodePushPreferences.BINARY_HASH_PREFERENCE, Context.MODE_PRIVATE);
         SharedPreferences.Editor editor = preferences.edit();
+        editor.putString("build", binaryBuild());
         editor.putString(CodePushPreferences.BINARY_HASH_PREFERENCE_KEY, binaryHash);
         editor.commit();
     }

@@ -1,6 +1,6 @@
 import { CodePush as NativeCodePush } from "./nativeCodePushPlugin";
 
-const DefaultServerUrl: string = "https://codepush.appcenter.ms/";
+
 
 /**
  * Provides information about the native app.
@@ -47,12 +47,9 @@ export class NativeAppInfo {
      * Gets the server URL from config.xml by calling into the native platform.
      */
     public static async getServerURL(): Promise<string> {
-        try {
-            const result = await NativeCodePush.getServerURL();
-            return result.value;
-        } catch (e) {
-            return DefaultServerUrl;
-        }
+        const { value } = await NativeCodePush.getServerURL();
+        if (new URL(value).protocol !== "https:") throw new Error("CodePush requires an HTTPS server.");
+        return value;
     }
 
     /**

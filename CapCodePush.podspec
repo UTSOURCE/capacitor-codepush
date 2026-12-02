@@ -13,6 +13,6 @@
     s.source_files = 'ios/Plugin/**/*.{swift,h,m,c,cc,mm,cpp}', 'ios/ZipFoundationSupport/**/*.{swift,h,m,c,cc,mm,cpp}'
     s.ios.deployment_target = '16.0'
     s.dependency 'Capacitor', '~> 9.0'
-    s.dependency 'ZIPFoundation', '~> 0.9.20'
+    s.dependency 'ZIPFoundation', '~> 0.9.21'
     s.swift_version = '5.0'
   end

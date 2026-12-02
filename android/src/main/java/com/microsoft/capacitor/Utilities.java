@@ -51,15 +51,13 @@ public class Utilities {
         return sb.toString();
     }
 
-    public static void deleteEntryRecursively(File entry) {
-        if (entry.isDirectory()) {
-            /* delete contents first */
-            for (File child : entry.listFiles()) {
-                Utilities.deleteEntryRecursively(child);
-            }
+    public static void deleteEntryRecursively(File entry) throws IOException {
+        if (!java.nio.file.Files.isSymbolicLink(entry.toPath()) && entry.isDirectory()) {
+            File[] children = entry.listFiles();
+            if (children == null) throw new IOException("Cannot enumerate deployment.");
+            for (File child : children) deleteEntryRecursively(child);
         }
-
-        entry.delete();
+        java.nio.file.Files.deleteIfExists(entry.toPath());
     }
 
     public static String getAppVersionName(Context context) throws PackageManager.NameNotFoundException {
@@ -133,6 +131,16 @@ public class Utilities {
         }
     }
 
+    static File zipDestination(File directory, String name) throws IOException {
+        File root = directory.getCanonicalFile();
+        File file = new File(root, name).getCanonicalFile();
+        if (name.startsWith("/") || name.contains("\\") || name.indexOf(':') >= 0 ||
+            !file.toPath().startsWith(root.toPath()) || file.equals(root) ||
+            java.util.Arrays.asList(name.split("/")).contains(".."))
+            throw new IOException("Invalid archive entry.");
+        return file;
+    }
+
     public static void unzip(File zipFile, File targetDirectory) throws IOException {
         ZipInputStream zis = new ZipInputStream(
                 new BufferedInputStream(new FileInputStream(zipFile)));
@@ -141,7 +149,7 @@ public class Utilities {
             int count;
             byte[] buffer = new byte[8192];
             while ((ze = zis.getNextEntry()) != null) {
-                File file = new File(targetDirectory, ze.getName());
+                File file = zipDestination(targetDirectory, ze.getName());
                 File dir = ze.isDirectory() ? file : file.getParentFile();
                 if (!dir.isDirectory() && !dir.mkdirs())
                     throw new FileNotFoundException("Failed to ensure directory: " +

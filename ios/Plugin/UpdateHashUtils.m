@@ -46,8 +46,22 @@
                     return;
                 }
             } else {
-                NSData* fileContents = [NSData dataWithContentsOfFile:fullFilePath];
-                NSString* fileContentsHash = [self computeHashForData:fileContents];
+                NSInputStream *stream = [NSInputStream inputStreamWithFileAtPath:fullFilePath];
+                [stream open];
+                CC_SHA256_CTX context;
+                CC_SHA256_Init(&context);
+                uint8_t buffer[32768], digest[CC_SHA256_DIGEST_LENGTH];
+                NSInteger count;
+                while ((count = [stream read:buffer maxLength:sizeof(buffer)]) > 0)
+                    CC_SHA256_Update(&context, buffer, (CC_LONG)count);
+                NSError *readError = stream.streamError;
+                [stream close];
+                if (!stream || count < 0) {
+                    *error = readError ?: [NSError errorWithDomain:NSCocoaErrorDomain code:NSFileReadUnknownError userInfo:nil];
+                    return;
+                }
+                CC_SHA256_Final(digest, &context);
+                NSString *fileContentsHash = [self hexDigest:digest];
                 [manifestEntries addObject:[[relativePath stringByAppendingString:@":"] stringByAppendingString:fileContentsHash]];
             }
         }
@@ -77,6 +91,10 @@
 {
     uint8_t digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(inputData.bytes, (CC_LONG)inputData.length, digest);
+    return [self hexDigest:digest];
+}
+
++ (NSString *)hexDigest:(const uint8_t *)digest {
     NSMutableString* inputHash = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
     for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
         [inputHash appendFormat:@"%02x", digest[i]];
@@ -97,6 +115,7 @@
                           pathPrefix:@"public"
                      manifestEntries:manifestEntries
                                error:error];
+    if (*error) return nil;
     return [self computeFinalHashFromManifestEntries:manifestEntries error:error];
 }
 

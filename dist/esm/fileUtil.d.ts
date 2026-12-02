@@ -22,10 +22,6 @@ export declare class FileUtil {
      */
     static deleteDataDirectory(path: string): Promise<void>;
     /**
-     * Deletes a given set of files from a directory.
-     */
-    static deleteEntriesFromDataDirectory(dirPath: string, filesToDelete: string[]): Promise<void>;
-    /**
      * Writes a string to a file.
      */
     static writeStringToFile(data: string, directory: Directory, path: string, createIfNotExists: boolean, callback: Callback<void>): Promise<void>;

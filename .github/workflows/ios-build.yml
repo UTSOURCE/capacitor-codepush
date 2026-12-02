@@ -1,39 +1,48 @@
-name: Build iOS plugin
+name: Verify plugin
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  build:
+  ios:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
           node-version: 24
-      - name: Check update reporting, installation and synchronization
+      - run: npm install --ignore-scripts --no-audit
+      - run: npm run build:plugin && git diff --exit-code -- dist
+      - run: npm test && bash test/ios-manifest-hash.sh
+      - name: Run iPhone recovery regression
         run: |
-          npm install --prefix "$RUNNER_TEMP/report-tests" --ignore-scripts --no-package-lock typescript@~6.0.3 code-push@4.2.3
-          NODE_PATH="$RUNNER_TEMP/report-tests/node_modules" node --test test/*.cjs
-      - name: Check native manifest hashes against the publisher format
-        run: bash test/ios-manifest-hash.sh
-      - name: Install the packaged plugin in a Capacitor 9 app
-        run: |
-          mkdir "$RUNNER_TEMP/consumer"
-          archive=$(npm pack --silent --ignore-scripts --pack-destination "$RUNNER_TEMP/consumer")
-          cd "$RUNNER_TEMP/consumer"
-          npm init -y
-          npm install --ignore-scripts "./$archive" @capacitor/core@9 @capacitor/ios@9 @capacitor/cli@9 @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9
-          mkdir www
-          touch www/index.html
-          npx cap init CodePushSmoke com.example.codepushsmoke --web-dir www
-          npx cap add ios
-      - name: Build the iOS simulator app
-        run: |
-          cd "$RUNNER_TEMP/consumer/ios/App"
-          xcodebuild -quiet -project App.xcodeproj -scheme App -configuration Debug -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+          sim=$(xcrun simctl list devices available -j | node -pe 'Object.values(JSON.parse(require("fs").readFileSync(0)).devices).flat().find(d=>d.name.startsWith("iPhone")).udid')
+          xcrun simctl boot "$sim" || true
+          xcrun simctl bootstatus "$sim" -b
+          SIMULATOR_UDID="$sim" bash test/run-simulator.sh ios
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm install --ignore-scripts --no-audit && npm run build:plugin
+      - name: Enable emulator acceleration
+        run: sudo chmod 666 /dev/kvm
+      - uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 31
+          arch: x86_64
+          script: bash test/run-simulator.sh android

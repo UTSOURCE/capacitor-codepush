@@ -204,24 +204,6 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             await filesystem.Filesystem.rmdir({ directory: filesystem.Directory.Data, path, recursive: true }).then(() => null);
         }
         /**
-         * Deletes a given set of files from a directory.
-         */
-        static async deleteEntriesFromDataDirectory(dirPath, filesToDelete) {
-            for (const file of filesToDelete) {
-                const path = dirPath + "/" + file;
-                const fileExists = await FileUtil.fileExists(filesystem.Directory.Data, path);
-                if (!fileExists)
-                    continue;
-                try {
-                    await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Data, path });
-                }
-                catch (error) {
-                    /* If delete fails, silently continue */
-                    console.log("Could not delete file: " + path);
-                }
-            }
-        }
-        /**
          * Writes a string to a file.
          */
         static async writeStringToFile(data, directory, path, createIfNotExists, callback) {
@@ -242,7 +224,6 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
         }
     }
 
-    const DefaultServerUrl = "https://codepush.appcenter.ms/";
     /**
      * Provides information about the native app.
      */
@@ -287,13 +268,10 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          * Gets the server URL from config.xml by calling into the native platform.
          */
         static async getServerURL() {
-            try {
-                const result = await CodePush$1.getServerURL();
-                return result.value;
-            }
-            catch (e) {
-                return DefaultServerUrl;
-            }
+            const { value } = await CodePush$1.getServerURL();
+            if (new URL(value).protocol !== "https:")
+                throw new Error("CodePush requires an HTTPS server.");
+            return value;
         }
         /**
          * Gets the deployment key from config.xml by calling into the native platform.
@@ -391,6 +369,14 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 requestCallback && requestCallback(new Error("Method Not Allowed"), null);
                 return;
             }
+            try {
+                if (new URL(url).protocol !== "https:")
+                    throw new Error();
+            }
+            catch (_a) {
+                requestCallback === null || requestCallback === void 0 ? void 0 : requestCallback(new Error("CodePush requires an HTTPS URL."), null);
+                return;
+            }
             const headers = {
                 "X-CodePush-Plugin-Name": "cordova-plugin-code-push",
                 "X-CodePush-Plugin-Version": "1.11.13",
@@ -402,6 +388,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             const options = {
                 method: methodName,
                 url,
+                disableRedirects: true,
                 headers,
                 // Without explicit timeouts a stalled connection never settles the
                 // promise below, which would leave the whole sync hanging forever.
@@ -842,32 +829,13 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             // TODO: create destination directory if it doesn't exist
             return FileUtil.copyDirectoryEntriesTo(source, target);
         }
-        static async copyCurrentPackage(newPackageLocation, ignoreList) {
-            const packageFile = await NativeAppInfo.isPendingUpdate()
-                ? LocalPackage.OldPackageInfoFile
-                : LocalPackage.PackageInfoFile;
-            const currentPackagePath = await new Promise(resolve => {
-                LocalPackage.getPackage(packageFile, (currentPackage) => resolve(currentPackage.localPath), () => resolve());
-            });
-            newPackageLocation = currentPackagePath ? newPackageLocation : newPackageLocation + "/public";
-            // https://github.com/ionic-team/capacitor/pull/2514 Directory.Application variable was removed. (TODO - for check)
-            const source = currentPackagePath ? { directory: filesystem.Directory.Data, path: currentPackagePath } : { directory: filesystem.Directory.Data, path: "public" };
-            const target = { directory: filesystem.Directory.Data, path: newPackageLocation };
-            return FileUtil.copyDirectoryEntriesTo(source, target, ignoreList);
-        }
-        static async handleDiffDeployment(newPackageLocation, diffManifest) {
-            let manifest;
-            try {
-                await LocalPackage.copyCurrentPackage(newPackageLocation, [".codepushrelease"]);
-                await LocalPackage.handleCleanDeployment(newPackageLocation);
-                /* delete files mentioned in the manifest */
-                const content = await FileUtil.readFile(diffManifest.directory, diffManifest.path);
-                manifest = JSON.parse(content);
-                await FileUtil.deleteEntriesFromDataDirectory(newPackageLocation, manifest.deletedFiles);
+        static async handleDiffDeployment(candidate, manifest) {
+            const parsed = JSON.parse(await FileUtil.readFile(manifest.directory, manifest.path));
+            if (!Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.deletedFiles) || !parsed.deletedFiles.every(file => typeof file === "string" && file.length > 0 && !/[\\:\u0000]/.test(file) &&
+                file.split("/").every(segment => segment && segment !== "." && segment !== ".."))) {
+                throw new Error("Invalid differential update manifest.");
             }
-            catch (error) {
-                throw new Error("Cannot perform diff-update.");
-            }
+            await CodePush$1.mergeDiff({ candidate, deletedFiles: parsed.deletedFiles });
         }
         /**
         * Writes the given local package information to the current package information file.
@@ -1070,7 +1038,14 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                         CodePushUtil.logMessage(`Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)));
                         if (attempt === MAX_ATTEMPTS)
                             throw e;
-                        await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+                        await new Promise((resolve, reject) => {
+                            const abort = () => { clearTimeout(timer); reject(signal.reason); };
+                            const timer = setTimeout(() => {
+                                signal.removeEventListener("abort", abort);
+                                resolve();
+                            }, attempt * 500);
+                            signal.addEventListener("abort", abort, { once: true });
+                        });
                     }
                 }
                 signal.throwIfAborted();
@@ -1086,9 +1061,13 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 localPackage.isFirstRun = false;
                 localPackage.failedInstall = installFailed;
                 localPackage.localPath = fullPath;
-                CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
+                CodePushUtil.logMessage("Package download succeeded.");
                 localPackage.downloadId = id;
-                await Sdk.queueDownloadReport(localPackage);
+                await new Promise((resolve, reject) => {
+                    const abort = () => reject(signal.reason);
+                    signal.addEventListener("abort", abort, { once: true });
+                    Sdk.queueDownloadReport(localPackage).then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
+                });
                 signal.throwIfAborted();
                 return localPackage;
             }
@@ -1186,8 +1165,12 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          * If using sync API, calling this function is not required since sync calls it internally.
          */
         notifyApplicationReady() {
+            var _a, _b, _c;
             Sdk.retryDownloadReports();
-            return CodePush$1.notifyApplicationReady();
+            const entry = (_b = (_a = globalThis.performance) === null || _a === void 0 ? void 0 : _a.getEntriesByType) === null || _b === void 0 ? void 0 : _b.call(_a, "navigation")[0];
+            const address = (entry === null || entry === void 0 ? void 0 : entry.name) || ((_c = globalThis.location) === null || _c === void 0 ? void 0 : _c.href);
+            const navigation = address ? new URL(address).searchParams.get("codePushNavigation") : null;
+            return CodePush$1.notifyApplicationReady({ navigation: navigation || undefined });
         }
         /**
          * Reloads the application. If there is a pending update package installed using ON_NEXT_RESTART or ON_NEXT_RESUME modes, the update
@@ -1203,6 +1186,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
         reportStatus(status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey) {
             if (((!label && appVersion === lastVersionLabelOrAppVersion) || label === lastVersionLabelOrAppVersion)
                 && deploymentKey === lastVersionDeploymentKey) {
+                void CodePush$1.reportSucceeded({ statusReport: { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey } });
                 // No-op since the new appVersion and label is exactly the same as the previous
                 // (the app might have been updated via a direct or HockeyApp deployment).
                 return;
@@ -1227,11 +1211,11 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                     lastVersionDeploymentKey
                 };
                 if (error) {
-                    CodePushUtil.logError(`An error occurred while reporting status: ${JSON.stringify(reportArgs)}`, error);
+                    CodePushUtil.logError("Deployment status report failed.", error);
                     CodePush$1.reportFailed({ statusReport: reportArgs });
                 }
                 else {
-                    CodePushUtil.logMessage(`Reported status: ${JSON.stringify(reportArgs)}`);
+                    CodePushUtil.logMessage("Deployment status reported.");
                     CodePush$1.reportSucceeded({ statusReport: reportArgs });
                 }
             };
@@ -1318,7 +1302,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                                 result.packageHash = remotePackage.packageHash;
                                 result.packageSize = remotePackage.packageSize;
                                 result.failedInstall = installFailed;
-                                CodePushUtil.logMessage("An update is available. " + JSON.stringify(result));
+                                CodePushUtil.logMessage("An update is available.");
                                 querySuccess && querySuccess(result);
                             }
                         }
@@ -1408,6 +1392,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             }
             catch (error) {
                 CodePushUtil.logError("An error occurred during sync.", error);
+                statusChanged(exports.SyncStatus.ERROR);
                 notify(syncOptions === null || syncOptions === void 0 ? void 0 : syncOptions.onSyncError, error);
                 throw error;
             }
@@ -1429,6 +1414,12 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
         async syncInternal(statusChanged, syncOptions, downloadProgress) {
             /* No options were specified, use default */
             const defaultSyncOptions = this.getDefaultSyncOptions();
+            if (syncOptions) {
+                syncOptions = Object.assign({}, syncOptions);
+                if (typeof syncOptions.updateDialog === "object" && syncOptions.updateDialog) {
+                    syncOptions.updateDialog = Object.assign({}, syncOptions.updateDialog);
+                }
+            }
             if (!syncOptions) {
                 syncOptions = defaultSyncOptions;
             }

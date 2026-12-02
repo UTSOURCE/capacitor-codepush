@@ -69,7 +69,14 @@ export class RemotePackage extends Package implements IRemotePackage {
             `Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)),
           );
           if (attempt === MAX_ATTEMPTS) throw e;
-          await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+          await new Promise<void>((resolve, reject) => {
+            const abort = () => { clearTimeout(timer); reject(signal.reason); };
+            const timer = setTimeout(() => {
+              signal.removeEventListener("abort", abort);
+              resolve();
+            }, attempt * 500);
+            signal.addEventListener("abort", abort, { once: true });
+          });
         }
       }
       signal.throwIfAborted();
@@ -86,9 +93,13 @@ export class RemotePackage extends Package implements IRemotePackage {
       localPackage.failedInstall = installFailed;
       localPackage.localPath = fullPath;
 
-      CodePushUtil.logMessage("Package download success: " + JSON.stringify(localPackage));
+      CodePushUtil.logMessage("Package download succeeded.");
       localPackage.downloadId = id;
-      await Sdk.queueDownloadReport(localPackage);
+      await new Promise<void>((resolve, reject) => {
+        const abort = () => reject(signal.reason);
+        signal.addEventListener("abort", abort, { once: true });
+        Sdk.queueDownloadReport(localPackage).then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
+      });
       signal.throwIfAborted();
       return localPackage;
     } catch (error) {

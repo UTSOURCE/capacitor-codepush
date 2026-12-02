@@ -17,6 +17,7 @@ CAP_PLUGIN(CodePushPlugin, "CodePush",
            CAP_PLUGIN_METHOD(getAppVersion, CAPPluginReturnPromise);
            CAP_PLUGIN_METHOD(install, CAPPluginReturnPromise);
            CAP_PLUGIN_METHOD(preInstall, CAPPluginReturnPromise);
+           CAP_PLUGIN_METHOD(mergeDiff, CAPPluginReturnPromise);
            CAP_PLUGIN_METHOD(isFailedUpdate, CAPPluginReturnPromise);
            CAP_PLUGIN_METHOD(isFirstRun, CAPPluginReturnPromise);
            CAP_PLUGIN_METHOD(isPendingUpdate, CAPPluginReturnPromise);

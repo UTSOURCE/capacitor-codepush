@@ -87,10 +87,29 @@ public class CodePushPackageManager {
         }
     }
 
-    public void cleanDeployments() {
-        File file = new File(this.context.getFilesDir() + "/codepush");
-        if (file.exists()) {
-            Utilities.deleteEntryRecursively(file);
+    public boolean cleanDeployments() {
+        try {
+            Files.deleteIfExists(currentFile().toPath());
+            Files.deleteIfExists(backupFile().toPath());
+            Utilities.deleteEntryRecursively(new File(context.getFilesDir(), "codepush"));
+            return true;
+        } catch (IOException error) {
+            Utilities.logException(error);
+            return false;
+        }
+    }
+
+    public void pruneUnreferencedVersions() {
+        CodePushPackageMetadata current = getCurrentPackageMetadata(), backup = getOldPackageMetadata();
+        if ((currentFile().exists() && current == null) || (backupFile().exists() && backup == null)) return;
+        File versions = new File(context.getFilesDir(), "codepush/deploy/versions");
+        File[] candidates = versions.listFiles();
+        if (candidates == null || Files.isSymbolicLink(versions.toPath())) return;
+        for (File candidate : candidates) {
+            String path = "codepush/deploy/versions/" + candidate.getName();
+            if (!candidate.getName().matches("[0-9a-f]{32}") || (current != null && path.equals(current.localPath))
+                    || (backup != null && path.equals(backup.localPath))) continue;
+            try { Utilities.deleteEntryRecursively(candidate); } catch (IOException error) { Utilities.logException(error); }
         }
     }
 

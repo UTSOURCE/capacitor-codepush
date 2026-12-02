@@ -6,8 +6,9 @@
 
 + (void)reportStatus:(StatusReport *)statusReport withWebView:(UIView *)webView;
 + (BOOL)hasFailedReport;
++ (void)flush:(UIView *)webView;
 + (StatusReport *)getFailedReport;
-+ (StatusReport *)getAndClearFailedReport;
+
 + (void)saveFailedReport:(StatusReport *)statusReport;
 + (void)saveSuccessfulReport:(StatusReport *)statusReport;
 

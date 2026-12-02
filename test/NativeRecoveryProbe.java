@@ -63,6 +63,13 @@ public class NativeRecoveryProbe {
 
     public static void main(String[] args) throws Exception {
         File root = new File(args[0]);
+        File safe = Utilities.zipDestination(root, "public/index.html");
+        check(safe.getParentFile().getParentFile().equals(root.getCanonicalFile()), "nested archive entry");
+        for (String name : new String[]{"..", "/", ".", "C:"}) {
+            try { Utilities.zipDestination(root, name); throw new AssertionError("invalid entry accepted"); }
+            catch (IOException expectedRejection) { }
+        }
+        System.out.println("PASS archive entry containment");
         activation(root);
         byte[] expected = new byte[65536];
         for (int i = 0; i < expected.length; i++) expected[i] = (byte)(i % 251);

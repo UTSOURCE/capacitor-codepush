@@ -22,7 +22,7 @@ async function run() {
   }
   for (const name of ['ios-resume', 'ios-ignore']) {
     const id = name === 'ios-resume' ? 'a'.repeat(32) : 'b'.repeat(32);
-    const options = { id, url: 'http://localhost:FIXTURE_PORT/' + name, progress: false };
+    const options = { id, url: 'https://localhost:FIXTURE_PORT/' + name, progress: false };
     let interrupted = false;
     try { await plugin('downloadUpdate', options); } catch { interrupted = true; }
     if (!interrupted) throw Error('fixture did not interrupt the download');

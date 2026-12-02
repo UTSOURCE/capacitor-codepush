@@ -233,32 +233,13 @@ export class LocalPackage extends Package {
         // TODO: create destination directory if it doesn't exist
         return FileUtil.copyDirectoryEntriesTo(source, target);
     }
-    static async copyCurrentPackage(newPackageLocation, ignoreList) {
-        const packageFile = await NativeAppInfo.isPendingUpdate()
-            ? LocalPackage.OldPackageInfoFile
-            : LocalPackage.PackageInfoFile;
-        const currentPackagePath = await new Promise(resolve => {
-            LocalPackage.getPackage(packageFile, (currentPackage) => resolve(currentPackage.localPath), () => resolve());
-        });
-        newPackageLocation = currentPackagePath ? newPackageLocation : newPackageLocation + "/public";
-        // https://github.com/ionic-team/capacitor/pull/2514 Directory.Application variable was removed. (TODO - for check)
-        const source = currentPackagePath ? { directory: Directory.Data, path: currentPackagePath } : { directory: Directory.Data, path: "public" };
-        const target = { directory: Directory.Data, path: newPackageLocation };
-        return FileUtil.copyDirectoryEntriesTo(source, target, ignoreList);
-    }
-    static async handleDiffDeployment(newPackageLocation, diffManifest) {
-        let manifest;
-        try {
-            await LocalPackage.copyCurrentPackage(newPackageLocation, [".codepushrelease"]);
-            await LocalPackage.handleCleanDeployment(newPackageLocation);
-            /* delete files mentioned in the manifest */
-            const content = await FileUtil.readFile(diffManifest.directory, diffManifest.path);
-            manifest = JSON.parse(content);
-            await FileUtil.deleteEntriesFromDataDirectory(newPackageLocation, manifest.deletedFiles);
+    static async handleDiffDeployment(candidate, manifest) {
+        const parsed = JSON.parse(await FileUtil.readFile(manifest.directory, manifest.path));
+        if (!Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.deletedFiles) || !parsed.deletedFiles.every(file => typeof file === "string" && file.length > 0 && !/[\\:\u0000]/.test(file) &&
+            file.split("/").every(segment => segment && segment !== "." && segment !== ".."))) {
+            throw new Error("Invalid differential update manifest.");
         }
-        catch (error) {
-            throw new Error("Cannot perform diff-update.");
-        }
+        await NativeCodePush.mergeDiff({ candidate, deletedFiles: parsed.deletedFiles });
     }
     /**
     * Writes the given local package information to the current package information file.

@@ -101,15 +101,35 @@ static NSString *const MinBackground = @"codePushMinimumBackgroundDuration";
     }
 }
 
-+(void)cleanDeployments {
-    // check if the file exists
-    NSString* documentLocation = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) objectAtIndex:0];
-    NSArray* codePushDirectoryArray = @[documentLocation, @"codepush" ];
-    NSString* codePushDirPath = [NSString pathWithComponents:codePushDirectoryArray];
-    if ([[NSFileManager defaultManager] fileExistsAtPath:codePushDirPath]) {
-        [[NSFileManager defaultManager] removeItemAtPath:codePushDirPath error:nil];
++ (BOOL)removeIfPresent:(NSURL *)url {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:url.path]) return YES;
+    NSError *error = nil;
+    if ([fm removeItemAtURL:url error:&error]) return YES;
+    NSLog(@"[CodePush] Deployment cleanup failed (%ld).", (long)error.code);
+    return NO;
+}
+
++ (BOOL)cleanDeployments {
+    NSURL *current = [self manifestURL:CurrentPackageManifestName];
+    return [self removeIfPresent:current] && [self removeIfPresent:[self manifestURL:OldPackageManifestName]] &&
+        [self removeIfPresent:current.URLByDeletingLastPathComponent];
+}
+
++ (void)pruneUnreferencedVersions {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *currentURL = [self manifestURL:CurrentPackageManifestName], *oldURL = [self manifestURL:OldPackageManifestName];
+    NSString *current = [self getCurrentPackageMetadata].localPath, *backup = [self getOldPackageMetadata].localPath;
+    if ((!current && [fm fileExistsAtPath:currentURL.path]) || (!backup && [fm fileExistsAtPath:oldURL.path])) return;
+    NSURL *versions = [currentURL.URLByDeletingLastPathComponent URLByAppendingPathComponent:@"deploy/versions"];
+    for (NSURL *candidate in [fm contentsOfDirectoryAtURL:versions includingPropertiesForKeys:nil options:0 error:nil]) {
+        NSString *name = candidate.lastPathComponent;
+        if ([name rangeOfString:@"^[0-9a-f]{32}$" options:NSRegularExpressionSearch].location == NSNotFound) continue;
+        NSString *path = [@"codepush/deploy/versions" stringByAppendingPathComponent:name];
+        if (![current isEqual:path] && ![backup isEqual:path]) [self removeIfPresent:candidate];
     }
 }
+
 
 + (NSString*)getCachedBinaryHash {
     NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];

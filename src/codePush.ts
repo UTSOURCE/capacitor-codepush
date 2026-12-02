@@ -103,7 +103,10 @@ class CodePush implements CodePushCapacitorPlugin {
    */
   public notifyApplicationReady(): Promise<void> {
     Sdk.retryDownloadReports();
-    return NativeCodePush.notifyApplicationReady();
+    const entry = globalThis.performance?.getEntriesByType?.("navigation")[0];
+    const address = entry?.name || globalThis.location?.href;
+    const navigation = address ? new URL(address).searchParams.get("codePushNavigation") : null;
+    return NativeCodePush.notifyApplicationReady({ navigation: navigation || undefined });
   }
 
   /**
@@ -121,6 +124,7 @@ class CodePush implements CodePushCapacitorPlugin {
   public reportStatus(status: number, label: string, appVersion: string, deploymentKey: string, lastVersionLabelOrAppVersion?: string, lastVersionDeploymentKey?: string) {
     if (((!label && appVersion === lastVersionLabelOrAppVersion) || label === lastVersionLabelOrAppVersion)
       && deploymentKey === lastVersionDeploymentKey) {
+      void NativeCodePush.reportSucceeded({ statusReport: { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey } });
       // No-op since the new appVersion and label is exactly the same as the previous
       // (the app might have been updated via a direct or HockeyApp deployment).
       return;
@@ -148,10 +152,10 @@ class CodePush implements CodePushCapacitorPlugin {
       };
 
       if (error) {
-        CodePushUtil.logError(`An error occurred while reporting status: ${JSON.stringify(reportArgs)}`, error);
+        CodePushUtil.logError("Deployment status report failed.", error);
         NativeCodePush.reportFailed({ statusReport: reportArgs });
       } else {
-        CodePushUtil.logMessage(`Reported status: ${JSON.stringify(reportArgs)}`);
+        CodePushUtil.logMessage("Deployment status reported.");
         NativeCodePush.reportSucceeded({ statusReport: reportArgs });
       }
     };
@@ -240,7 +244,7 @@ class CodePush implements CodePushCapacitorPlugin {
               result.packageHash = remotePackage.packageHash;
               result.packageSize = remotePackage.packageSize;
               result.failedInstall = installFailed;
-              CodePushUtil.logMessage("An update is available. " + JSON.stringify(result));
+              CodePushUtil.logMessage("An update is available.");
               querySuccess && querySuccess(result);
             }
           } else {
@@ -330,6 +334,7 @@ class CodePush implements CodePushCapacitorPlugin {
       return status;
     } catch (error) {
       CodePushUtil.logError("An error occurred during sync.", error);
+      statusChanged(SyncStatus.ERROR);
       notify(syncOptions?.onSyncError, error);
       throw error;
     } finally {
@@ -352,6 +357,12 @@ class CodePush implements CodePushCapacitorPlugin {
 
     /* No options were specified, use default */
     const defaultSyncOptions = this.getDefaultSyncOptions();
+    if (syncOptions) {
+      syncOptions = { ...syncOptions };
+      if (typeof syncOptions.updateDialog === "object" && syncOptions.updateDialog) {
+        syncOptions.updateDialog = { ...syncOptions.updateDialog };
+      }
+    }
     if (!syncOptions) {
       syncOptions = defaultSyncOptions;
     } else {

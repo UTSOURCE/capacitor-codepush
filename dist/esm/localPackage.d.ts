@@ -44,7 +44,6 @@ export declare class LocalPackage extends Package implements ILocalPackage {
     private static handleDeployment;
     private createPackageMetadata;
     private static handleCleanDeployment;
-    private static copyCurrentPackage;
     private static handleDiffDeployment;
     /**
     * Writes the given local package information to the current package information file.

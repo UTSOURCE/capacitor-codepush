@@ -42,6 +42,12 @@ export class HttpRequester implements Http.Requester {
             return;
         }
 
+        try {
+            if (new URL(url).protocol !== "https:") throw new Error();
+        } catch {
+            requestCallback?.(new Error("CodePush requires an HTTPS URL."), null);
+            return;
+        }
         const headers: { [key: string]: string } = {
             "X-CodePush-Plugin-Name": "cordova-plugin-code-push",
             "X-CodePush-Plugin-Version": "1.11.13",
@@ -53,6 +59,7 @@ export class HttpRequester implements Http.Requester {
         const options: HttpOptions = {
             method: methodName,
             url,
+            disableRedirects: true,
             headers,
             // Without explicit timeouts a stalled connection never settles the
             // promise below, which would leave the whole sync hanging forever.

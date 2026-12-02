@@ -7,10 +7,10 @@
 
 import { InstallOptions } from "./installOptions";
 import { PluginListenerHandle, registerPlugin } from "@capacitor/core";
-import { SyncOptions } from "./syncOptions";
-import { SuccessCallback } from "./callbackUtil";
+
+
 import { DownloadProgress } from "./package";
-import { SyncStatus } from "./syncStatus";
+
 
 interface StatusReport {
     status: number;
@@ -61,7 +61,8 @@ export interface NativeCodePushPlugin {
     getBinaryHash(): Promise<PluginCallResponse<string>>;
     getDataEntryType(options: NativePathOptions): Promise<PluginCallResponse<string | null>>;
     getPackageHash(options: NativePathOptions): Promise<PluginCallResponse<string>>;
-    notifyApplicationReady(): Promise<void>;
+    notifyApplicationReady(options?: { navigation?: string }): Promise<void>;
+    mergeDiff(options: { candidate: string; deletedFiles: string[] }): Promise<void>;
     isFirstRun(options: NativeHashOptions): Promise<PluginCallResponse<boolean>>;
     isPendingUpdate(): Promise<PluginCallResponse<boolean>>;
     isFailedUpdate(options: NativeHashOptions): Promise<PluginCallResponse<boolean>>;
@@ -75,7 +76,7 @@ export interface NativeCodePushPlugin {
     unzip(options: NativeUnzipOptions): Promise<void>;
     downloadUpdate(options: { id: string; url: string; progress: boolean }): Promise<PluginCallResponse<string>>;
     cancelDownload(options: { id: string; url?: string }): Promise<void>;
-    sync(syncOptions?: SyncOptions, downloadProgress?: SuccessCallback<DownloadProgress>): Promise<SyncStatus>;
+
     addListener(eventName: "codePushStatus", listenerFunc: (info: any) => void): void;
     addListener(eventName: "codePushDownloadProgress", listenerFunc: (progress: DownloadProgress & { id: string }) => void): Promise<PluginListenerHandle>;
 }

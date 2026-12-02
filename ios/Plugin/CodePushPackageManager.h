@@ -9,8 +9,10 @@
 + (BOOL)installManifest:(NSString *)metadata options:(InstallOptions *)options error:(NSError **)error;
 + (BOOL)transitionToConfirmed:(BOOL)confirmed error:(NSError **)error;
 + (CodePushPackageMetadata *)getCurrentPackageMetadata;
++ (CodePushPackageMetadata *)getOldPackageMetadata;
 + (void)clearFailedUpdates;
-+ (void)cleanDeployments;
++ (BOOL)cleanDeployments;
++ (void)pruneUnreferencedVersions;
 + (NSString *)getCachedBinaryHash;
 + (void)saveBinaryHash:(NSString *)binaryHash;
 + (BOOL)isFailedHash:(NSString *)packageHash;

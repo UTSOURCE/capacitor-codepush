@@ -5,7 +5,7 @@
 
 @implementation CodePushReportingManager
 
-int HasFailedReport = -1; // -1 = unset, 0 = false, 1 = true
+static NSString *const QueueKey = @"CodePushReportQueueV2";
 
 NSString* const FailedStatusReportKey = @"CODE_PUSH_FAILED_STATUS_REPORT_KEY";
 NSString* const LastVersionPreference = @"CODE_PUSH_LAST_VERSION";
@@ -29,14 +29,14 @@ NSString* const LastVersionPreferenceLabelOrAppVersionKey = @"LAST_VERSION_LABEL
             }
         }
 
-        /* JS function to call: window.codePush.reportStatus(status: number, label: String, appVersion: String, deploymentKey: String) */
+        [self saveFailedReport:statusReport];
         NSArray *arguments = @[@(statusReport.status), statusReport.label ?: NSNull.null,
                                statusReport.appVersion ?: NSNull.null, statusReport.deploymentKey,
                                lastVersionLabelOrAppVersionParameter ?: NSNull.null,
                                lastVersionDeploymentKeyParameter ?: NSNull.null];
         NSData *data = [NSJSONSerialization dataWithJSONObject:arguments options:0 error:NULL];
         NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-        NSString *script = [NSString stringWithFormat:@"document.addEventListener(\"deviceready\", function () { window.codePush.reportStatus(...%@.map(value => value ?? undefined)); });", json];
+        NSString *script = [NSString stringWithFormat:@"window.codePush && window.codePush.reportStatus(...%@.map(value => value ?? undefined))", json];
         if ([webView respondsToSelector:@selector(evaluateJavaScript:completionHandler:)]) {
             // The WKWebView requires JS evaluation to occur on the main
             // thread starting with iOS11, so ensure that we dispatch to it before executing.
@@ -47,57 +47,62 @@ NSString* const LastVersionPreferenceLabelOrAppVersionKey = @"LAST_VERSION_LABEL
     }
 }
 
-+ (BOOL)hasFailedReport {
-    if (HasFailedReport == -1) {
-        HasFailedReport = [self getFailedReport] != nil;
++ (NSMutableArray *)queue {
+    NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+    NSMutableArray *queue = [[prefs arrayForKey:QueueKey] mutableCopy] ?: [NSMutableArray new];
+    NSDictionary *legacy = [prefs dictionaryForKey:FailedStatusReportKey];
+    if (legacy) {
+        if (![queue containsObject:legacy]) [queue addObject:legacy];
+        [prefs setObject:queue forKey:QueueKey];
+        [prefs removeObjectForKey:FailedStatusReportKey];
     }
-
-    return HasFailedReport;
+    return queue;
 }
 
-+ (StatusReport*)getFailedReport {
-    NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
-    NSDictionary* failedReportDict = [preferences objectForKey:FailedStatusReportKey];
-    if (!failedReportDict) {
-        return nil;
-    }
-
-    return [[StatusReport alloc] initWithDictionary:failedReportDict];
++ (void)flush:(UIView *)webView {
+    NSArray *items;
+    @synchronized(self) { items = [[self queue] copy]; }
+    for (NSDictionary *item in items)
+        [self reportStatus:[[StatusReport alloc] initWithDictionary:item] withWebView:webView];
 }
 
-+ (StatusReport*)getAndClearFailedReport {
-    StatusReport* failedReport = [self getFailedReport];
-    [self clearFailedReport];
-    HasFailedReport = 0;
-    return failedReport;
-}
++ (BOOL)hasFailedReport { return [self getFailedReport] != nil; }
 
-+ (void)clearFailedReport {
-    NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
-    [preferences removeObjectForKey:FailedStatusReportKey];
-    [preferences synchronize];
-}
-
-+ (void)saveFailedReport:(StatusReport*)statusReport {
-    NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
-    [preferences setObject:[statusReport toDictionary] forKey:FailedStatusReportKey];
-    [preferences synchronize];
-    HasFailedReport = 1;
-}
-
-+ (void)saveSuccessfulReport:(StatusReport*)statusReport {
-    if (statusReport.status == STORE_VERSION || statusReport.status == UPDATE_CONFIRMED) {
-        NSDictionary* newLastVersion = @{
-                                         LastVersionPreferenceLabelOrAppVersionKey:(statusReport.label ? statusReport.label : statusReport.appVersion),
-                                         LastVersionPreferenceDeploymentKeyKey:statusReport.deploymentKey
-                                        };
-        NSUserDefaults* preferences = [NSUserDefaults standardUserDefaults];
-        [preferences setObject:newLastVersion forKey:LastVersionPreference];
-        [preferences synchronize];
-        [self clearFailedReport];
-        HasFailedReport = 0;
++ (StatusReport *)getFailedReport {
+    @synchronized(self) {
+        NSDictionary *first = [self queue].firstObject;
+        return first ? [[StatusReport alloc] initWithDictionary:first] : nil;
     }
 }
+
++ (NSArray *)identity:(StatusReport *)report {
+    return @[@(report.status), report.label ?: NSNull.null, report.appVersion ?: NSNull.null, report.deploymentKey ?: NSNull.null];
+}
+
++ (void)saveFailedReport:(StatusReport *)report {
+    if (!report.deploymentKey) return;
+    @synchronized(self) {
+        NSMutableArray *queue = [self queue];
+        for (NSDictionary *item in queue)
+            if ([[self identity:[[StatusReport alloc] initWithDictionary:item]] isEqual:[self identity:report]]) return;
+        [queue addObject:report.toDictionary];
+        [NSUserDefaults.standardUserDefaults setObject:queue forKey:QueueKey];
+    }
+}
+
++ (void)saveSuccessfulReport:(StatusReport *)report {
+    @synchronized(self) {
+        NSUserDefaults *prefs = NSUserDefaults.standardUserDefaults;
+        if (report.deploymentKey && (report.status == STORE_VERSION || report.status == UPDATE_CONFIRMED))
+            [prefs setObject:@{LastVersionPreferenceLabelOrAppVersionKey:report.label ?: report.appVersion ?: @"",
+                               LastVersionPreferenceDeploymentKeyKey:report.deploymentKey} forKey:LastVersionPreference];
+        NSMutableArray *queue = [self queue];
+        for (NSDictionary *item in queue.copy)
+            if ([[self identity:[[StatusReport alloc] initWithDictionary:item]] isEqual:[self identity:report]]) [queue removeObject:item];
+        [prefs setObject:queue forKey:QueueKey];
+    }
+}
+
 
 @end
 

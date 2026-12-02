@@ -5,7 +5,7 @@ if (require.main === module && process.argv[2]) {
     const attempts = new Map();
     const iosBody = Buffer.alloc(2 * 1024 * 1024);
     for (let i = 0; i < iosBody.length; i++) iosBody[i] = i % 251;
-    const server = http.createServer((req, res) => {
+    const handler = (req, res) => {
         const name = req.url.slice(1);
         const attempt = (attempts.get(name) || 0) + 1;
         attempts.set(name, attempt);
@@ -51,6 +51,10 @@ if (require.main === module && process.argv[2]) {
             return res.writeHead(409).end();
         }
         res.writeHead(200, { 'Content-Length': body.length }).end(body);
-    });
+    };
+    const fs = require('node:fs');
+    const server = process.argv[3] ? require('node:https').createServer({
+        key: fs.readFileSync(process.argv[3]), cert: fs.readFileSync(process.argv[4])
+    }, handler) : http.createServer(handler);
     server.listen(Number(process.argv[2]), '127.0.0.1', () => console.log(server.address().port));
 }
