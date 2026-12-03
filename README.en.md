@@ -1,6 +1,6 @@
 # Capacitor CodePush
 
-[简体中文](./README.md) · English
+[简体中文](./README.zh-CN.md) · English
 
 `@utsource/capacitor-codepush` delivers HTML, CSS, JavaScript, and asset updates to Capacitor apps on Android and iOS through a self-hosted CodePush server. Changes to native plugins, permissions, or native configuration require a new native build.
 
