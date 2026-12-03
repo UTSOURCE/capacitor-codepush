@@ -3,8 +3,27 @@ import { CapacitorHttp as NativeHttp } from "@capacitor/core";
  * XMLHttpRequest-based implementation of Http.Requester.
  */
 export class HttpRequester {
-    constructor(contentType) {
+    constructor(contentType, receiptId) {
         this.contentType = contentType;
+        this.receiptId = receiptId;
+    }
+    static supportsDownloadReceipts(serverUrl) {
+        return HttpRequester.receiptServers.has(serverUrl.replace(/\/+$/, ""));
+    }
+    static sendDownloadReceipt(config, deploymentKey, label, id) {
+        const requester = new HttpRequester("application/json", id);
+        const url = config.serverUrl.replace(/\/+$/, "") + "/v0.1/public/codepush/report_status/download";
+        const body = { deployment_key: deploymentKey, client_unique_id: config.clientUniqueId, label };
+        return new Promise((resolve, reject) => {
+            requester.request(2 /* Http.Verb.POST */, url, JSON.stringify(body), (error, response) => {
+                if (error)
+                    reject(error);
+                else if (response.statusCode === 200 && response.body === "OK")
+                    resolve();
+                else
+                    reject(new Error("Download receipt was not acknowledged."));
+            });
+        });
     }
     request(verb, url, callbackOrRequestBody, callback) {
         var requestBody;
@@ -43,6 +62,8 @@ export class HttpRequester {
             "X-CodePush-Plugin-Version": "1.11.13",
             "X-CodePush-SDK-Version": "3.1.5"
         };
+        if (this.receiptId)
+            headers["X-CodePush-Receipt-Id"] = this.receiptId;
         if (this.contentType) {
             headers["Content-Type"] = this.contentType;
         }
@@ -64,6 +85,17 @@ export class HttpRequester {
         }
         NativeHttp.request(options)
             .then((nativeRes) => {
+            if (methodName === "GET" && nativeRes.status === 200) {
+                const endpoint = new URL(url);
+                if (endpoint.pathname.endsWith(HttpRequester.updatePath)) {
+                    const server = endpoint.origin + endpoint.pathname.slice(0, -HttpRequester.updatePath.length);
+                    const supported = Object.entries(nativeRes.headers || {}).some(([name, value]) => name.toLowerCase() === "x-codepush-download-receipts" && value === "1");
+                    if (supported)
+                        HttpRequester.receiptServers.add(server);
+                    else
+                        HttpRequester.receiptServers.delete(server);
+                }
+            }
             if (typeof nativeRes.data === "object")
                 nativeRes.data = JSON.stringify(nativeRes.data);
             var response = { statusCode: nativeRes.status, body: nativeRes.data };
@@ -103,4 +135,6 @@ export class HttpRequester {
         }
     }
 }
+HttpRequester.receiptServers = new Set();
+HttpRequester.updatePath = "/v0.1/public/codepush/update_check";
 //# sourceMappingURL=httpRequester.js.map

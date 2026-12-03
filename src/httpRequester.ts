@@ -1,4 +1,4 @@
-import { Http } from "code-push/script/acquisition-sdk";
+import { Configuration, Http } from "code-push/script/acquisition-sdk";
 import type { Callback } from "./callbackUtil";
 import type { HttpResponse, HttpOptions } from "@capacitor/core";
 import { CapacitorHttp as NativeHttp } from "@capacitor/core";
@@ -8,10 +8,26 @@ import { CapacitorHttp as NativeHttp } from "@capacitor/core";
  * XMLHttpRequest-based implementation of Http.Requester.
  */
 export class HttpRequester implements Http.Requester {
-    private contentType: string | undefined;
+    private static readonly receiptServers = new Set<string>();
+    private static readonly updatePath = "/v0.1/public/codepush/update_check";
 
-    constructor(contentType?: string | undefined) {
-        this.contentType = contentType;
+    constructor(private contentType?: string, private receiptId?: string) {}
+
+    public static supportsDownloadReceipts(serverUrl: string): boolean {
+        return HttpRequester.receiptServers.has(serverUrl.replace(/\/+$/, ""));
+    }
+
+    public static sendDownloadReceipt(config: Configuration, deploymentKey: string, label: string, id: string): Promise<void> {
+        const requester = new HttpRequester("application/json", id);
+        const url = config.serverUrl.replace(/\/+$/, "") + "/v0.1/public/codepush/report_status/download";
+        const body = { deployment_key: deploymentKey, client_unique_id: config.clientUniqueId, label };
+        return new Promise((resolve, reject) => {
+            requester.request(Http.Verb.POST, url, JSON.stringify(body), (error, response) => {
+                if (error) reject(error);
+                else if (response.statusCode === 200 && response.body === "OK") resolve();
+                else reject(new Error("Download receipt was not acknowledged."));
+            });
+        });
     }
 
     public request(verb: Http.Verb, url: string, callbackOrRequestBody: Callback<Http.Response> | string, callback?: Callback<Http.Response>): void {
@@ -53,6 +69,7 @@ export class HttpRequester implements Http.Requester {
             "X-CodePush-Plugin-Version": "1.11.13",
             "X-CodePush-SDK-Version": "3.1.5"
         };
+        if (this.receiptId) headers["X-CodePush-Receipt-Id"] = this.receiptId;
         if (this.contentType) {
             headers["Content-Type"] = this.contentType;
         }
@@ -73,6 +90,16 @@ export class HttpRequester implements Http.Requester {
         }
         NativeHttp.request(options)
             .then((nativeRes: HttpResponse) => {
+                if (methodName === "GET" && nativeRes.status === 200) {
+                    const endpoint = new URL(url);
+                    if (endpoint.pathname.endsWith(HttpRequester.updatePath)) {
+                        const server = endpoint.origin + endpoint.pathname.slice(0, -HttpRequester.updatePath.length);
+                        const supported = Object.entries(nativeRes.headers || {}).some(([name, value]) =>
+                            name.toLowerCase() === "x-codepush-download-receipts" && value === "1");
+                        if (supported) HttpRequester.receiptServers.add(server);
+                        else HttpRequester.receiptServers.delete(server);
+                    }
+                }
                 if (typeof nativeRes.data === "object") nativeRes.data = JSON.stringify(nativeRes.data);
                 var response: Http.Response = { statusCode: nativeRes.status, body: nativeRes.data };
                 requestCallback && requestCallback(null, response);

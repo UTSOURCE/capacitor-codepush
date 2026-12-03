@@ -653,8 +653,27 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
      * XMLHttpRequest-based implementation of Http.Requester.
      */
     class HttpRequester {
-        constructor(contentType) {
+        constructor(contentType, receiptId) {
             this.contentType = contentType;
+            this.receiptId = receiptId;
+        }
+        static supportsDownloadReceipts(serverUrl) {
+            return HttpRequester.receiptServers.has(serverUrl.replace(/\/+$/, ""));
+        }
+        static sendDownloadReceipt(config, deploymentKey, label, id) {
+            const requester = new HttpRequester("application/json", id);
+            const url = config.serverUrl.replace(/\/+$/, "") + "/v0.1/public/codepush/report_status/download";
+            const body = { deployment_key: deploymentKey, client_unique_id: config.clientUniqueId, label };
+            return new Promise((resolve, reject) => {
+                requester.request(2 /* Http.Verb.POST */, url, JSON.stringify(body), (error, response) => {
+                    if (error)
+                        reject(error);
+                    else if (response.statusCode === 200 && response.body === "OK")
+                        resolve();
+                    else
+                        reject(new Error("Download receipt was not acknowledged."));
+                });
+            });
         }
         request(verb, url, callbackOrRequestBody, callback) {
             var requestBody;
@@ -693,6 +712,8 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 "X-CodePush-Plugin-Version": "1.11.13",
                 "X-CodePush-SDK-Version": "3.1.5"
             };
+            if (this.receiptId)
+                headers["X-CodePush-Receipt-Id"] = this.receiptId;
             if (this.contentType) {
                 headers["Content-Type"] = this.contentType;
             }
@@ -714,6 +735,17 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             }
             core.CapacitorHttp.request(options)
                 .then((nativeRes) => {
+                if (methodName === "GET" && nativeRes.status === 200) {
+                    const endpoint = new URL(url);
+                    if (endpoint.pathname.endsWith(HttpRequester.updatePath)) {
+                        const server = endpoint.origin + endpoint.pathname.slice(0, -HttpRequester.updatePath.length);
+                        const supported = Object.entries(nativeRes.headers || {}).some(([name, value]) => name.toLowerCase() === "x-codepush-download-receipts" && value === "1");
+                        if (supported)
+                            HttpRequester.receiptServers.add(server);
+                        else
+                            HttpRequester.receiptServers.delete(server);
+                    }
+                }
                 if (typeof nativeRes.data === "object")
                     nativeRes.data = JSON.stringify(nativeRes.data);
                 var response = { statusCode: nativeRes.status, body: nativeRes.data };
@@ -753,6 +785,8 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             }
         }
     }
+    HttpRequester.receiptServers = new Set();
+    HttpRequester.updatePath = "/v0.1/public/codepush/update_check";
 
     /**
      * Interacts with the CodePush Acquisition SDK.
@@ -843,19 +877,27 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 callback && callback(new Error("An error occured while reporting the download status. " + e));
             }
         }
-        static async queueDownloadReport(pkg) {
-            const key = Sdk.downloadReportPrefix + JSON.stringify([pkg.deploymentKey, pkg.label]);
-            // Persist before the immediate install can replace this WebView.
+        static async queueDownloadReport(pkg, downloadId) {
+            var _a;
+            const server = (_a = Sdk.DefaultConfiguration) === null || _a === void 0 ? void 0 : _a.serverUrl;
+            const keyed = downloadId && server && HttpRequester.supportsDownloadReceipts(server);
+            const parts = keyed ? [pkg.deploymentKey, pkg.label, downloadId] : [pkg.deploymentKey, pkg.label];
+            const key = Sdk.downloadReportPrefix + JSON.stringify(parts);
             try {
-                window.localStorage.setItem(key, "1");
+                window.localStorage.setItem(key, keyed ? server : "1");
             }
-            catch (_a) {
+            catch (_b) {
                 Sdk.reportStatusDownload(pkg, pkg.deploymentKey);
                 return;
             }
-            // Finish the first attempt before the caller can replace this WebView.
-            // Otherwise an acknowledged report can be replayed during the reload.
-            await Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
+            const delivery = Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label, keyed ? downloadId : undefined, server);
+            if (!keyed)
+                return delivery;
+            // Once persisted, the same ID can be retried even if install replaces this WebView.
+            await new Promise(resolve => {
+                const timer = setTimeout(resolve, 1000);
+                delivery.then(() => { clearTimeout(timer); resolve(); });
+            });
         }
         static retryDownloadReports() {
             let keys;
@@ -871,9 +913,13 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                     continue;
                 try {
                     const receipt = JSON.parse(key.slice(Sdk.downloadReportPrefix.length));
-                    if (Array.isArray(receipt) && receipt.length === 2 &&
-                        receipt.every(value => typeof value === "string" && value.length > 0)) {
-                        Sdk.sendPendingDownload(key, receipt[0], receipt[1]);
+                    if (!Array.isArray(receipt) || !receipt.every(value => typeof value === "string" && value.length > 0))
+                        continue;
+                    if (receipt.length === 2) {
+                        void Sdk.sendPendingDownload(key, receipt[0], receipt[1]);
+                    }
+                    else if (receipt.length === 3 && /^[0-9a-f]{32}$/.test(receipt[2])) {
+                        void Sdk.sendPendingDownload(key, receipt[0], receipt[1], receipt[2], window.localStorage.getItem(key));
                     }
                 }
                 catch (_b) {
@@ -881,38 +927,42 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 }
             }
         }
-        static async sendPendingDownload(key, deploymentKey, label) {
-            if (Sdk.sendingDownloads.has(key)) {
-                return;
+        static sendPendingDownload(key, deploymentKey, label, receiptId, server) {
+            const pending = Sdk.sendingDownloads.get(key);
+            if (pending)
+                return pending;
+            const delivery = Sdk.deliverDownload(deploymentKey, label, receiptId, server)
+                .then(() => window.localStorage.removeItem(key))
+                .catch(() => { })
+                .then(() => { Sdk.sendingDownloads.delete(key); });
+            Sdk.sendingDownloads.set(key, delivery);
+            return delivery;
+        }
+        static async deliverDownload(deploymentKey, label, receiptId, server) {
+            const manager = await Sdk.getAcquisitionManager(deploymentKey, "application/json");
+            if (receiptId) {
+                const config = Sdk.DefaultConfiguration;
+                if (config.serverUrl !== server)
+                    throw new Error("Download receipt belongs to another server.");
+                return HttpRequester.sendDownloadReceipt(config, deploymentKey, label, receiptId);
             }
-            Sdk.sendingDownloads.add(key);
-            try {
-                const manager = await Sdk.getAcquisitionManager(deploymentKey, "application/json");
-                // The acquisition SDK reads only label from the package for a download report.
-                const report = {
-                    label,
-                    deploymentKey,
-                    appVersion: Sdk.DefaultConfiguration.appVersion,
-                    description: "",
-                    packageSize: 0,
-                    packageHash: "",
-                    isMandatory: false
-                };
-                await new Promise((resolve, reject) => {
-                    manager.reportStatusDownload(report, error => error ? reject(error) : resolve());
-                });
-                window.localStorage.removeItem(key);
-            }
-            catch (_a) {
-                // The next application-ready notification retries the pending receipt.
-            }
-            finally {
-                Sdk.sendingDownloads.delete(key);
-            }
+            // The acquisition SDK reads only label from the package for a download report.
+            const report = {
+                label,
+                deploymentKey,
+                appVersion: Sdk.DefaultConfiguration.appVersion,
+                description: "",
+                packageSize: 0,
+                packageHash: "",
+                isMandatory: false
+            };
+            await new Promise((resolve, reject) => {
+                manager.reportStatusDownload(report, error => error ? reject(error) : resolve());
+            });
         }
     }
     Sdk.downloadReportPrefix = "codepush.pendingDownload.";
-    Sdk.sendingDownloads = new Set();
+    Sdk.sendingDownloads = new Map();
 
     /**
      * Defines a remote package, which represents an update package available for download.
@@ -942,6 +992,9 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             if (!this.downloadUrl) {
                 throw new Error("The remote package does not contain a download URL.");
             }
+            const abortReason = () => signal.reason || new DOMException("Download cancelled.", "AbortError");
+            const throwIfAborted = () => { if (signal.aborted)
+                throw abortReason(); };
             let progressHandle;
             let fullPath;
             try {
@@ -957,19 +1010,19 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 }
                 const MAX_ATTEMPTS = 3;
                 for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-                    signal.throwIfAborted();
+                    throwIfAborted();
                     try {
                         const result = await CodePush$1.downloadUpdate({ id, url: this.downloadUrl, progress: !!downloadProgress });
                         fullPath = result.value;
                         break;
                     }
                     catch (e) {
-                        signal.throwIfAborted();
+                        throwIfAborted();
                         CodePushUtil.logMessage(`Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)));
                         if (attempt === MAX_ATTEMPTS)
                             throw e;
                         await new Promise((resolve, reject) => {
-                            const abort = () => { clearTimeout(timer); reject(signal.reason); };
+                            const abort = () => { clearTimeout(timer); reject(abortReason()); };
                             const timer = setTimeout(() => {
                                 signal.removeEventListener("abort", abort);
                                 resolve();
@@ -978,9 +1031,9 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                         });
                     }
                 }
-                signal.throwIfAborted();
+                throwIfAborted();
                 const installFailed = await NativeAppInfo.isFailedUpdate(this.packageHash);
-                signal.throwIfAborted();
+                throwIfAborted();
                 const localPackage = new LocalPackage();
                 localPackage.deploymentKey = this.deploymentKey;
                 localPackage.description = this.description;
@@ -994,18 +1047,18 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                 CodePushUtil.logMessage("Package download succeeded.");
                 localPackage.downloadId = id;
                 await new Promise((resolve, reject) => {
-                    const abort = () => reject(signal.reason);
+                    const abort = () => reject(abortReason());
                     signal.addEventListener("abort", abort, { once: true });
-                    Sdk.queueDownloadReport(localPackage).then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
+                    Sdk.queueDownloadReport(localPackage, id).then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
                 });
-                signal.throwIfAborted();
+                throwIfAborted();
                 return localPackage;
             }
             catch (error) {
                 if (fullPath) {
                     await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Cache, path: "codepush/" + id + ".zip" }).catch(() => { });
                 }
-                signal.throwIfAborted();
+                throwIfAborted();
                 throw new Error("An error occurred while downloading the package. " + CodePushUtil.getErrorMessage(error));
             }
             finally {

@@ -21,7 +21,8 @@ export declare class Sdk {
      * Reports the download status to the CodePush server.
      */
     static reportStatusDownload(pkg: IPackage, deploymentKey?: string, callback?: Callback<void>): Promise<void>;
-    static queueDownloadReport(pkg: IPackage): Promise<void>;
+    static queueDownloadReport(pkg: IPackage, downloadId?: string): Promise<void>;
     static retryDownloadReports(): void;
     private static sendPendingDownload;
+    private static deliverDownload;
 }

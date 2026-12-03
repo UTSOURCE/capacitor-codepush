@@ -5,14 +5,14 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 const ts = require('typescript');
 
-function moduleExports(file, dependencies) {
+function moduleExports(file, dependencies, controller = AbortController) {
     const filename = path.join(__dirname, '../src', file + '.ts');
     const { outputText } = ts.transpileModule(fs.readFileSync(filename, 'utf8'), {
         compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2017 }
     });
     const exports = {};
     vm.runInNewContext(outputText, {
-        exports, window: {}, AbortController, setTimeout,
+        exports, window: {}, AbortController: controller, DOMException, setTimeout, clearTimeout,
         require(name) {
             assert.ok(dependencies[name], 'Unexpected dependency: ' + name);
             return dependencies[name];
@@ -127,7 +127,7 @@ test('native ready and dialog failures settle sync and release the lock', async 
     assert.equal(await codePush.sync(), SyncStatus.UP_TO_DATE);
 });
 
-function loadDownloads() {
+function loadDownloads(controller) {
     let nextId = 0;
     const transfers = new Map();
     const progressListeners = new Set();
@@ -146,7 +146,7 @@ function loadDownloads() {
         } },
         './package': { Package: class {} },
         './sdk': { Sdk: { queueDownloadReport: async () => {} } }
-    });
+    }, controller);
     const newPackage = () => Object.assign(new RemotePackage(), { downloadUrl: 'https://example.invalid' });
     return { transfers, progressListeners, newPackage };
 }
@@ -179,4 +179,22 @@ test('an immediate cancellation stops the download before registering a transfer
     await cancelled;
     assert.equal(transfers.size, 0);
     assert.equal(progressListeners.size, 0);
+});
+
+test('WebViews with only the original AbortSignal API can download and cancel', async () => {
+    class LegacyController extends AbortController {
+        constructor() {
+            super();
+            Object.defineProperties(this.signal, { throwIfAborted: { value: undefined }, reason: { value: undefined } });
+        }
+    }
+    const { transfers, newPackage } = loadDownloads(LegacyController);
+    const first = newPackage();
+    const ok = first.download();
+    transfers.get('1').resolve({ value: 'file:///cache/codepush/1.zip' });
+    assert.equal((await ok).localPath, 'file:///cache/codepush/1.zip');
+    const second = newPackage();
+    const stopped = assert.rejects(second.download(), { name: 'AbortError' });
+    await second.abortDownload();
+    await stopped;
 });

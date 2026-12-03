@@ -44,6 +44,8 @@ export class RemotePackage extends Package implements IRemotePackage {
       throw new Error("The remote package does not contain a download URL.");
     }
 
+    const abortReason = () => signal.reason || new DOMException("Download cancelled.", "AbortError");
+    const throwIfAborted = () => { if (signal.aborted) throw abortReason(); };
     let progressHandle: PluginListenerHandle | undefined;
     let fullPath: string;
     try {
@@ -58,19 +60,19 @@ export class RemotePackage extends Package implements IRemotePackage {
 
       const MAX_ATTEMPTS = 3;
       for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
-        signal.throwIfAborted();
+        throwIfAborted();
         try {
           const result = await NativeCodePush.downloadUpdate({ id, url: this.downloadUrl, progress: !!downloadProgress });
           fullPath = result.value;
           break;
         } catch (e) {
-          signal.throwIfAborted();
+          throwIfAborted();
           CodePushUtil.logMessage(
             `Download attempt ${attempt}/${MAX_ATTEMPTS} failed: ` + ((e && e.message) || String(e)),
           );
           if (attempt === MAX_ATTEMPTS) throw e;
           await new Promise<void>((resolve, reject) => {
-            const abort = () => { clearTimeout(timer); reject(signal.reason); };
+            const abort = () => { clearTimeout(timer); reject(abortReason()); };
             const timer = setTimeout(() => {
               signal.removeEventListener("abort", abort);
               resolve();
@@ -79,9 +81,9 @@ export class RemotePackage extends Package implements IRemotePackage {
           });
         }
       }
-      signal.throwIfAborted();
+      throwIfAborted();
       const installFailed = await NativeAppInfo.isFailedUpdate(this.packageHash);
-      signal.throwIfAborted();
+      throwIfAborted();
       const localPackage = new LocalPackage();
       localPackage.deploymentKey = this.deploymentKey;
       localPackage.description = this.description;
@@ -96,17 +98,17 @@ export class RemotePackage extends Package implements IRemotePackage {
       CodePushUtil.logMessage("Package download succeeded.");
       localPackage.downloadId = id;
       await new Promise<void>((resolve, reject) => {
-        const abort = () => reject(signal.reason);
+        const abort = () => reject(abortReason());
         signal.addEventListener("abort", abort, { once: true });
-        Sdk.queueDownloadReport(localPackage).then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
+        Sdk.queueDownloadReport(localPackage, id).then(resolve, reject).then(() => signal.removeEventListener("abort", abort));
       });
-      signal.throwIfAborted();
+      throwIfAborted();
       return localPackage;
     } catch (error) {
       if (fullPath) {
         await Filesystem.deleteFile({ directory: Directory.Cache, path: "codepush/" + id + ".zip" }).catch(() => {});
       }
-      signal.throwIfAborted();
+      throwIfAborted();
       throw new Error("An error occurred while downloading the package. " + CodePushUtil.getErrorMessage(error));
     } finally {
       if (progressHandle) {

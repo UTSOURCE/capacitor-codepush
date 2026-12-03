@@ -13,7 +13,7 @@ export class Sdk {
     private static DefaultAcquisitionManager: AcquisitionManager;
     private static DefaultConfiguration: Configuration;
     private static readonly downloadReportPrefix = "codepush.pendingDownload.";
-    private static readonly sendingDownloads = new Set<string>();
+    private static readonly sendingDownloads = new Map<string, Promise<void>>();
 
     /**
      * Reads the CodePush configuration and creates an AcquisitionManager instance using it.
@@ -101,18 +101,24 @@ export class Sdk {
         }
     }
 
-    public static async queueDownloadReport(pkg: IPackage): Promise<void> {
-        const key = Sdk.downloadReportPrefix + JSON.stringify([pkg.deploymentKey, pkg.label]);
-        // Persist before the immediate install can replace this WebView.
+    public static async queueDownloadReport(pkg: IPackage, downloadId?: string): Promise<void> {
+        const server = Sdk.DefaultConfiguration?.serverUrl;
+        const keyed = downloadId && server && HttpRequester.supportsDownloadReceipts(server);
+        const parts = keyed ? [pkg.deploymentKey, pkg.label, downloadId] : [pkg.deploymentKey, pkg.label];
+        const key = Sdk.downloadReportPrefix + JSON.stringify(parts);
         try {
-            window.localStorage.setItem(key, "1");
+            window.localStorage.setItem(key, keyed ? server : "1");
         } catch {
             Sdk.reportStatusDownload(pkg, pkg.deploymentKey);
             return;
         }
-        // Finish the first attempt before the caller can replace this WebView.
-        // Otherwise an acknowledged report can be replayed during the reload.
-        await Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label);
+        const delivery = Sdk.sendPendingDownload(key, pkg.deploymentKey, pkg.label, keyed ? downloadId : undefined, server);
+        if (!keyed) return delivery;
+        // Once persisted, the same ID can be retried even if install replaces this WebView.
+        await new Promise<void>(resolve => {
+            const timer = setTimeout(resolve, 1000);
+            delivery.then(() => { clearTimeout(timer); resolve(); });
+        });
     }
 
     public static retryDownloadReports(): void {
@@ -127,9 +133,11 @@ export class Sdk {
             if (!key.startsWith(Sdk.downloadReportPrefix)) continue;
             try {
                 const receipt: unknown = JSON.parse(key.slice(Sdk.downloadReportPrefix.length));
-                if (Array.isArray(receipt) && receipt.length === 2 &&
-                    receipt.every(value => typeof value === "string" && value.length > 0)) {
-                    Sdk.sendPendingDownload(key, receipt[0], receipt[1]);
+                if (!Array.isArray(receipt) || !receipt.every(value => typeof value === "string" && value.length > 0)) continue;
+                if (receipt.length === 2) {
+                    void Sdk.sendPendingDownload(key, receipt[0], receipt[1]);
+                } else if (receipt.length === 3 && /^[0-9a-f]{32}$/.test(receipt[2])) {
+                    void Sdk.sendPendingDownload(key, receipt[0], receipt[1], receipt[2], window.localStorage.getItem(key));
                 }
             } catch {
                 // A malformed receipt must not prevent other reports from being sent.
@@ -137,31 +145,36 @@ export class Sdk {
         }
     }
 
-    private static async sendPendingDownload(key: string, deploymentKey: string, label: string): Promise<void> {
-        if (Sdk.sendingDownloads.has(key)) {
-            return;
+    private static sendPendingDownload(key: string, deploymentKey: string, label: string, receiptId?: string, server?: string): Promise<void> {
+        const pending = Sdk.sendingDownloads.get(key);
+        if (pending) return pending;
+        const delivery = Sdk.deliverDownload(deploymentKey, label, receiptId, server)
+            .then(() => window.localStorage.removeItem(key))
+            .catch(() => { /* Retry on the next application-ready notification. */ })
+            .then(() => { Sdk.sendingDownloads.delete(key); });
+        Sdk.sendingDownloads.set(key, delivery);
+        return delivery;
+    }
+
+    private static async deliverDownload(deploymentKey: string, label: string, receiptId?: string, server?: string): Promise<void> {
+        const manager = await Sdk.getAcquisitionManager(deploymentKey, "application/json");
+        if (receiptId) {
+            const config = Sdk.DefaultConfiguration;
+            if (config.serverUrl !== server) throw new Error("Download receipt belongs to another server.");
+            return HttpRequester.sendDownloadReceipt(config, deploymentKey, label, receiptId);
         }
-        Sdk.sendingDownloads.add(key);
-        try {
-            const manager = await Sdk.getAcquisitionManager(deploymentKey, "application/json");
-            // The acquisition SDK reads only label from the package for a download report.
-            const report = {
-                label,
-                deploymentKey,
-                appVersion: Sdk.DefaultConfiguration.appVersion,
-                description: "",
-                packageSize: 0,
-                packageHash: "",
-                isMandatory: false
-            };
-            await new Promise<void>((resolve, reject) => {
-                manager.reportStatusDownload(report, error => error ? reject(error) : resolve());
-            });
-            window.localStorage.removeItem(key);
-        } catch {
-            // The next application-ready notification retries the pending receipt.
-        } finally {
-            Sdk.sendingDownloads.delete(key);
-        }
+        // The acquisition SDK reads only label from the package for a download report.
+        const report = {
+            label,
+            deploymentKey,
+            appVersion: Sdk.DefaultConfiguration.appVersion,
+            description: "",
+            packageSize: 0,
+            packageHash: "",
+            isMandatory: false
+        };
+        await new Promise<void>((resolve, reject) => {
+            manager.reportStatusDownload(report, error => error ? reject(error) : resolve());
+        });
     }
 }
