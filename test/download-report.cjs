@@ -4,7 +4,7 @@ const path = require('node:path');
 const { test } = require('node:test');
 const vm = require('node:vm');
 const ts = require('typescript');
-const { AcquisitionManager } = require('code-push/script/acquisition-sdk');
+const { AcquisitionManager } = require('../dist/esm/acquisition/acquisition-sdk.js');
 
 const compile = filename => ts.transpileModule(
     fs.readFileSync(path.join(__dirname, '../src', filename), 'utf8'),
@@ -38,7 +38,7 @@ function load(localStorage, respond = callback => callback(null, { statusCode: 2
         }
     }
     const dependencies = {
-        'code-push/script/acquisition-sdk': { AcquisitionManager },
+        './acquisition/acquisition-sdk': { AcquisitionManager },
         './httpRequester': { HttpRequester: transport || HttpRequester },
         './nativeAppInfo': { NativeAppInfo: {
             getServerURL: async () => 'https://test.invalid/',

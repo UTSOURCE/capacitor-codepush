@@ -15,7 +15,6 @@ function load(preflightError, computedHash = 'expected-content', nativeError) {
     const exports = {};
     const dependencies = {
         '@capacitor/filesystem': { Directory: { Data: 'DATA' } },
-        'code-push/script/acquisition-sdk': { AcquisitionStatus: { DeploymentFailed: 'DeploymentFailed' } },
         './codePushUtil': { CodePushUtil: {
             logMessage() {},
             copyUnassignedMembers() {},

@@ -1,4 +1,4 @@
-import { AcquisitionManager } from "code-push/script/acquisition-sdk";
+import { AcquisitionManager } from "./acquisition/acquisition-sdk";
 import { HttpRequester } from "./httpRequester";
 import { NativeAppInfo } from "./nativeAppInfo";
 import { Device } from "@capacitor/device";

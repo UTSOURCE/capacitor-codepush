@@ -27,7 +27,7 @@ const { InstallMode } = moduleExports('installMode', {});
 function loadSync(dialog = {}, pending = false, dependencies = {}) {
     const log = [];
     const { codePush } = moduleExports('codePush', {
-        'code-push/script/acquisition-sdk': {},
+        './acquisition/acquisition-sdk': {},
         '@capacitor/dialog': { Dialog: dialog },
         './codePushUtil': { CodePushUtil: {
             logMessage() {},
@@ -53,7 +53,7 @@ test('same-label failures are sent and acknowledged only after success, includin
     const events = [];
     let reply;
     const { codePush } = loadSync({}, false, {
-        'code-push/script/acquisition-sdk': { AcquisitionStatus: { DeploymentFailed:'failed', DeploymentSucceeded:'succeeded' } },
+        './acquisition/acquisition-sdk': { AcquisitionStatus: { DeploymentFailed:'failed', DeploymentSucceeded:'succeeded' } },
         './nativeCodePushPlugin': { ReportStatus: {STORE_VERSION:0, UPDATE_CONFIRMED:1, UPDATE_ROLLED_BACK:2}, CodePush:{
             async reportSucceeded() { events.push('ack'); },
             async reportFailed() { events.push('queued'); }

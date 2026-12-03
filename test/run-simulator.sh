@@ -25,11 +25,16 @@ archive=$(cd "$root" && npm pack --silent --ignore-scripts --pack-destination "$
 npm init -y >/dev/null
 mkdir legacy
 legacy_archive=$(npm pack --silent --ignore-scripts --pack-destination legacy @utsource/capacitor-codepush@9.0.5)
-tar -xzf "legacy/$legacy_archive" -C legacy
 native_package="./$archive"
 if [[ $native_version == legacy ]]; then native_package="./legacy/$legacy_archive"; fi
 npm install --no-audit --no-fund --ignore-scripts "$native_package" @capacitor/core@9 @capacitor/cli@9 "@capacitor/$platform@9" @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9 >/dev/null
-node "$root/test/prepare-simulator.cjs" "$work/www" "$work/legacy/package/dist/esm/index.js" "$native_version"
+facade=node_modules/@utsource/capacitor-codepush/dist/esm/index.js
+if [[ $native_version != legacy ]]; then
+  # The legacy facade still needs its own management SDK to build the fixture.
+  npm install --prefix "$work/legacy" --legacy-peer-deps --no-audit --no-fund --ignore-scripts "$work/legacy/$legacy_archive" >/dev/null
+  facade="legacy/$facade"
+fi
+node "$root/test/prepare-simulator.cjs" "$work/www" "$work/$facade" "$native_version"
 npx cap init CodePushCheck "$app" --web-dir www >/dev/null
 npx cap add "$platform" >/dev/null
 if [[ $platform == android ]]; then

@@ -1,4 +1,4 @@
-import { AcquisitionStatus } from "code-push/script/acquisition-sdk";
+import { AcquisitionStatus } from "./acquisition/acquisition-sdk";
 import { CodePushUtil } from "./codePushUtil";
 import { InstallMode } from "./installMode";
 import { LocalPackage } from "./localPackage";

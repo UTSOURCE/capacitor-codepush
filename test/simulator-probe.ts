@@ -5,7 +5,7 @@ import { Directory, Encoding, Filesystem } from "@capacitor/filesystem";
 import { InstallMode } from "../src/installMode";
 import { Sdk } from "../src/sdk";
 import { supportsNativeDiff } from "../src/nativeCodePushPlugin";
-import { AcquisitionManager } from "code-push/script/acquisition-sdk";
+import { AcquisitionManager } from "../src/acquisition/acquisition-sdk";
 
 const dir = Directory.Data;
 const state = "simulator-state";

@@ -1,4 +1,4 @@
-import { AcquisitionManager } from "code-push/script/acquisition-sdk";
+import { AcquisitionManager } from "./acquisition/acquisition-sdk";
 import { Callback } from "./callbackUtil";
 import { IPackage } from "./package";
 /**

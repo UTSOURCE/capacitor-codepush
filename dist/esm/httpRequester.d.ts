@@ -1,4 +1,4 @@
-import { Configuration, Http } from "code-push/script/acquisition-sdk";
+import { Configuration, Http } from "./acquisition/acquisition-sdk";
 import type { Callback } from "./callbackUtil";
 /**
  * XMLHttpRequest-based implementation of Http.Requester.
