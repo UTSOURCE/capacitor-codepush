@@ -11,6 +11,7 @@
     s.author = package['author']
     s.source = { :git => 'https://github.com/UTSOURCE/capacitor-codepush.git', :tag => s.version.to_s }
     s.source_files = 'ios/Plugin/**/*.{swift,h,m,c,cc,mm,cpp}', 'ios/ZipFoundationSupport/**/*.{swift,h,m,c,cc,mm,cpp}'
+    s.resource_bundles = { 'CodePushBridge' => ['ios/ZipFoundationSupport/Bridge/public/codepush-ready.js'] }
     s.ios.deployment_target = '16.0'
     s.dependency 'Capacitor', '~> 9.0'
     s.dependency 'ZIPFoundation', '~> 0.9.21'

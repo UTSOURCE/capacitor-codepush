@@ -1,14 +1,14 @@
 import { Directory, Filesystem, GetUriOptions } from "@capacitor/filesystem";
-import { AcquisitionStatus } from "code-push/script/acquisition-sdk";
+
 import { Callback, ErrorCallback, SuccessCallback } from "./callbackUtil";
 import { CodePushUtil } from "./codePushUtil";
 import { FileUtil } from "./fileUtil";
 import { InstallMode } from "./installMode";
 import { InstallOptions } from "./installOptions";
 import { NativeAppInfo } from "./nativeAppInfo";
-import { CodePush as NativeCodePush } from "./nativeCodePushPlugin";
+import { CodePush as NativeCodePush, ReportStatus } from "./nativeCodePushPlugin";
 import { ILocalPackage, IPackageInfoMetadata, Package } from "./package";
-import { Sdk } from "./sdk";
+
 
 
 /**
@@ -100,151 +100,46 @@ export class LocalPackage extends Package implements ILocalPackage {
             CodePushUtil.logMessage("Install succeeded.");
             return installMode;
         } catch (error) {
+            if (this.deploymentKey && this.label) {
+                try {
+                    await NativeCodePush.reportFailed({
+                        statusReport: { status: ReportStatus.UPDATE_ROLLED_BACK, label: this.label,
+                            appVersion: this.appVersion, deploymentKey: this.deploymentKey },
+                        sendNow: true
+                    });
+                } catch {
+                    CodePushUtil.logMessage("Could not persist the failed installation report.");
+                }
+            }
             if (candidate) await FileUtil.deleteDataDirectory(candidate).catch(() => {});
             if (archive) {
                 await Filesystem.deleteFile({ directory: Directory.Cache, path: "codepush/" + archive + ".zip" }).catch(() => {});
                 this.downloadId = undefined;
             }
-            Sdk.reportStatusDeploy(this, AcquisitionStatus.DeploymentFailed, this.deploymentKey);
+
             throw error;
         } finally {
             LocalPackage.installing = false;
         }
     }
 
-    private verifyPackage(deploymentResult: DeploymentResult): Promise<void> {
-        return new Promise((resolve, reject) => {
-            var deployDir = deploymentResult.deployDir;
+    private async verifyPackage({ deployDir, isDiffUpdate }: DeploymentResult): Promise<void> {
+        CodePushUtil.logMessage(isDiffUpdate ? "Applying diff update" : "Applying full update");
+        const publicKey = (await NativeCodePush.getPublicKey())?.value;
+        const signaturePath = deployDir + "/public/.codepushrelease";
+        const signature = await FileUtil.fileExists(Directory.Data, signaturePath)
+            ? await FileUtil.readFile(Directory.Data, signaturePath)
+            : null;
+        if (publicKey && !signature) throw new Error("The update is missing its required signature.");
 
-            var verificationFail: ErrorCallback = (error: Error) => {
-                reject(error);
-            };
-
-            var verify = (isSignatureVerificationEnabled: boolean, isSignatureAppearedInBundle: boolean, publicKey: string, signature: string) => {
-                if (isSignatureVerificationEnabled) {
-                    if (isSignatureAppearedInBundle) {
-                        this.verifyHash(deployDir, this.packageHash, verificationFail, () => {
-                            this.verifySignature(deployDir, this.packageHash, publicKey, signature, verificationFail, resolve);
-                        });
-                    } else {
-                        var errorMessage =
-                        "Error! Public key was provided but there is no JWT signature within app bundle to verify. " +
-                        "Possible reasons, why that might happen: \n" +
-                        "1. You've been released CodePush bundle update using version of CodePush CLI that is not support code signing.\n" +
-                        "2. You've been released CodePush bundle update without providing --privateKeyPath option.";
-                        reject(new Error(errorMessage));
-                    }
-                } else {
-                    if (isSignatureAppearedInBundle) {
-                        CodePushUtil.logMessage(
-                            "Warning! JWT signature exists in codepush update but code integrity check couldn't be performed because there is no public key configured. " +
-                            "Please ensure that public key is properly configured within your application."
-                        );
-
-                        // verifyHash
-                        this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
-                    } else {
-                        this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
-                    }
-                }
-            };
-
-            if (deploymentResult.isDiffUpdate){
-                CodePushUtil.logMessage("Applying diff update");
-            } else {
-                CodePushUtil.logMessage("Applying full update");
-            }
-
-            var isSignatureVerificationEnabled: boolean, isSignatureAppearedInBundle: boolean;
-            var publicKey: string;
-
-            this.getPublicKey((error, publicKeyResult) => {
-                if (error) {
-                    reject(new Error("Error reading public key. " + error));
-                    return;
-                }
-
-                publicKey = publicKeyResult;
-                isSignatureVerificationEnabled = !!publicKey;
-
-                this.getSignatureFromUpdate(deploymentResult.deployDir, (error, signature) => {
-                    if (error) {
-                        reject(new Error("Error reading signature from update. " + error));
-                        return;
-                    }
-
-                    isSignatureAppearedInBundle = !!signature;
-
-                    verify(isSignatureVerificationEnabled, isSignatureAppearedInBundle, publicKey, signature);
-                });
-            });
-        });
-    }
-
-    private getPublicKey(callback: Callback<string>) {
-
-        var success = (publicKey: string) => {
-            callback(null, publicKey);
-        };
-
-        var fail = (error: Error) => {
-            callback(error, null);
-        };
-
-        NativeCodePush.getPublicKey().then(result => success(result.value || null), fail);
-    }
-
-    private async getSignatureFromUpdate(deployDir: string, callback: Callback<string>){
-
-        const filePath = deployDir + "/public/.codepushrelease";
-
-        if (!await FileUtil.fileExists(Directory.Data, filePath)) {
-            // signature absents in the bundle
-            callback(null, null);
-            return;
+        const hash = await NativeCodePush.getPackageHash({ path: deployDir });
+        if (!this.packageHash || hash.value !== this.packageHash) {
+            throw new Error("The update contents failed the data integrity check.");
         }
-
-        try {
-            const signature = await FileUtil.readFile(Directory.Data, filePath);
-            callback(null, signature);
-        } catch (error) {
-            // error reading signature file from bundle
-            callback(error, null);
+        if (publicKey) {
+            const signedHash = await NativeCodePush.decodeSignature({ publicKey, signature });
+            if (signedHash.value !== this.packageHash) throw new Error("The update contents failed the code signing check.");
         }
-    }
-
-    private verifyHash(deployDir: string, newUpdateHash: string, errorCallback: ErrorCallback, successCallback: SuccessCallback<void>){
-        var packageHashSuccess = (computedHash: string) => {
-            if (computedHash !== newUpdateHash) {
-                errorCallback(new Error("The update contents failed the data integrity check."));
-                return;
-            }
-
-            CodePushUtil.logMessage("The update contents succeeded the data integrity check.");
-            successCallback();
-        };
-        var packageHashFail = (error: Error) => {
-            errorCallback(new Error("Unable to compute hash for package: " + error));
-        };
-        CodePushUtil.logMessage("Verifying hash for folder path: " + deployDir);
-        NativeCodePush.getPackageHash({path: deployDir}).then(result => packageHashSuccess(result.value), packageHashFail);
-    }
-
-    private verifySignature(deployDir: string, newUpdateHash: string, publicKey: string, signature: string, errorCallback: ErrorCallback, successCallback: SuccessCallback<void>){
-        var decodeSignatureSuccess = (contentHash: string) => {
-            if (contentHash !== newUpdateHash) {
-                errorCallback(new Error("The update contents failed the code signing check."));
-                return;
-            }
-
-            CodePushUtil.logMessage("The update contents succeeded the code signing check.");
-            successCallback();
-        };
-        var decodeSignatureFail = (error: Error) => {
-            errorCallback(new Error("Unable to verify signature for package: " + error));
-        };
-        CodePushUtil.logMessage("Verifying signature for folder path: " + deployDir);
-        NativeCodePush.decodeSignature({publicKey, signature}).then(result => decodeSignatureSuccess(result.value), decodeSignatureFail);
     }
 
     private static async handleDeployment(newPackageLocation: string): Promise<DeploymentResult> {

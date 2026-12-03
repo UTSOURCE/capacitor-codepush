@@ -19,6 +19,7 @@ apply plugin: 'com.android.library'
 
 android {
     namespace "com.microsoft.capacitor.codepush"
+    sourceSets.main.assets.srcDir "../ios/ZipFoundationSupport/Bridge"
     compileSdk = project.hasProperty('compileSdkVersion') ? rootProject.ext.compileSdkVersion : 37
     buildFeatures {
         resValues = true

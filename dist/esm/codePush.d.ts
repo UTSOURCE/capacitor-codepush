@@ -1,4 +1,5 @@
 import { ErrorCallback, SuccessCallback } from "./callbackUtil";
+import { ReportStatus } from "./nativeCodePushPlugin";
 import { DownloadProgress, ILocalPackage, IRemotePackage } from "./package";
 import { SyncOptions } from "./syncOptions";
 import { SyncStatus } from "./syncStatus";
@@ -78,6 +79,7 @@ declare class CodePush implements CodePushCapacitorPlugin {
      * Whether or not a sync is currently in progress.
      */
     private static SyncInProgress;
+    private readonly sendingDeployments;
     /**
      * Notifies the plugin that the update operation succeeded and that the application is ready.
      * Calling this function is required on the first run after an update. On every subsequent application run, calling this function is a noop.
@@ -93,7 +95,7 @@ declare class CodePush implements CodePushCapacitorPlugin {
      * Reports an application status back to the server.
      * !!! This function is called from the native side, please make changes accordingly. !!!
      */
-    reportStatus(status: number, label: string, appVersion: string, deploymentKey: string, lastVersionLabelOrAppVersion?: string, lastVersionDeploymentKey?: string): void;
+    reportStatus(status: ReportStatus, label: string, appVersion: string, deploymentKey: string, lastVersionLabelOrAppVersion?: string, lastVersionDeploymentKey?: string): Promise<void>;
     /**
      * Get the current package information.
      *

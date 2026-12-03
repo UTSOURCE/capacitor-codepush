@@ -37,10 +37,6 @@ export declare class LocalPackage extends Package implements ILocalPackage {
      */
     install(installOptions?: InstallOptions): Promise<InstallMode>;
     private verifyPackage;
-    private getPublicKey;
-    private getSignatureFromUpdate;
-    private verifyHash;
-    private verifySignature;
     private static handleDeployment;
     private createPackageMetadata;
     private static handleCleanDeployment;

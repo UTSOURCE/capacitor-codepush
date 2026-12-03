@@ -6,19 +6,26 @@
 // Licensed under the MIT license.
 
 import { InstallOptions } from "./installOptions";
-import { PluginListenerHandle, registerPlugin } from "@capacitor/core";
+import { Capacitor, PluginListenerHandle, registerPlugin } from "@capacitor/core";
 
 
 import { DownloadProgress } from "./package";
 
+
+// Keep these values aligned with the Android and iOS deployment report formats.
+export enum ReportStatus {
+    STORE_VERSION = 0,
+    UPDATE_CONFIRMED = 1,
+    UPDATE_ROLLED_BACK = 2
+}
 
 interface StatusReport {
     status: number;
     label: string;
     appVersion: string;
     deploymentKey: string;
-    lastVersionLabelOrAppVersion: string;
-    lastVersionDeploymentKey: string;
+    lastVersionLabelOrAppVersion?: string;
+    lastVersionDeploymentKey?: string;
 }
 
 interface PluginCallResponse<T> {
@@ -67,7 +74,7 @@ export interface NativeCodePushPlugin {
     isPendingUpdate(): Promise<PluginCallResponse<boolean>>;
     isFailedUpdate(options: NativeHashOptions): Promise<PluginCallResponse<boolean>>;
     install(options: NativeInstallOptions): Promise<void>;
-    reportFailed(options: NativeStatusReportOptions): Promise<void>;
+    reportFailed(options: NativeStatusReportOptions & { sendNow?: boolean }): Promise<void>;
     reportSucceeded(options: NativeStatusReportOptions): Promise<void>;
     restartApplication(): Promise<void>;
     preInstall(options: NativeInstallOptions): Promise<void>;
@@ -79,6 +86,15 @@ export interface NativeCodePushPlugin {
 
     addListener(eventName: "codePushStatus", listenerFunc: (info: any) => void): void;
     addListener(eventName: "codePushDownloadProgress", listenerFunc: (progress: DownloadProgress & { id: string }) => void): Promise<PluginListenerHandle>;
+}
+
+// Capacitor uses these native method headers to dispatch plugin proxy calls.
+export function supportsNativeDiff(): boolean {
+    const runtime = Capacitor as typeof Capacitor & {
+        PluginHeaders?: readonly { name: string; methods: readonly { name: string }[] }[];
+    };
+    return runtime.PluginHeaders?.find(plugin => plugin.name === "CodePush")
+        ?.methods.some(method => method.name === "mergeDiff") === true;
 }
 
 export const CodePush = /*#__PURE__*/ registerPlugin<NativeCodePushPlugin>("CodePush");

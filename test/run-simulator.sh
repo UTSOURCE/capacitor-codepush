@@ -1,10 +1,11 @@
 #!/usr/bin/env bash
 set -euo pipefail
 platform=$1
+native_version=${2:-current}
 root=$(cd "$(dirname "$0")/.." && pwd -P)
 work=$(mktemp -d)
 work=$(cd "$work" && pwd -P)
-app="org.example.codepush.check$(date +%s)"
+app="org.example.codepush.check$(date +%s)${native_version//./}"
 cd "$work"
 fixture_pid=''
 fixture_port=''
@@ -22,13 +23,20 @@ release() {
 trap release EXIT
 archive=$(cd "$root" && npm pack --silent --ignore-scripts --pack-destination "$work")
 npm init -y >/dev/null
-npm install --no-audit --no-fund --ignore-scripts "./$archive" @capacitor/core@9 @capacitor/cli@9 "@capacitor/$platform@9" @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9 >/dev/null
-node "$root/test/prepare-simulator.cjs" "$work/www"
+mkdir legacy
+legacy_archive=$(npm pack --silent --ignore-scripts --pack-destination legacy @utsource/capacitor-codepush@9.0.5)
+tar -xzf "legacy/$legacy_archive" -C legacy
+native_package="./$archive"
+if [[ $native_version == legacy ]]; then native_package="./legacy/$legacy_archive"; fi
+npm install --no-audit --no-fund --ignore-scripts "$native_package" @capacitor/core@9 @capacitor/cli@9 "@capacitor/$platform@9" @capacitor/device@9 @capacitor/dialog@9 @capacitor/filesystem@9 >/dev/null
+node "$root/test/prepare-simulator.cjs" "$work/www" "$work/legacy/package/dist/esm/index.js" "$native_version"
 npx cap init CodePushCheck "$app" --web-dir www >/dev/null
 npx cap add "$platform" >/dev/null
 if [[ $platform == android ]]; then
-  mkdir -p android/app/src/main/java/com/microsoft/capacitor
-  cp "$root/test/NativeRecoveryProbe.java" android/app/src/main/java/com/microsoft/capacitor/
+  if [[ $native_version == current ]]; then
+    mkdir -p android/app/src/main/java/com/microsoft/capacitor
+    cp "$root/test/NativeRecoveryProbe.java" android/app/src/main/java/com/microsoft/capacitor/
+  fi
   (cd android && ./gradlew --console=plain :app:assembleDebug)
   adb -e install android/app/build/outputs/apk/debug/app-debug.apk >/dev/null
   node "$root/test/range-fixture.cjs" 0 > "$work/port" &
@@ -39,7 +47,9 @@ if [[ $platform == android ]]; then
   probe_dir="/data/local/tmp/$app"
   adb -e shell mkdir "$probe_dir"
   apk=$(adb -e shell pm path "$app" | tr -d '\r' | sed -n '1s/^package://p')
-  adb -e shell "CLASSPATH=$apk app_process / com.microsoft.capacitor.NativeRecoveryProbe $probe_dir http://127.0.0.1:$fixture_port"
+  if [[ $native_version == current ]]; then
+    adb -e shell "CLASSPATH=$apk app_process / com.microsoft.capacitor.NativeRecoveryProbe $probe_dir http://127.0.0.1:$fixture_port"
+  fi
   launch() { adb -e shell am start -n "$app/.MainActivity" >/dev/null; }
   stop() { adb -e shell am force-stop "$app"; }
   state() { adb -e shell run-as "$app" cat files/simulator-state 2>/dev/null | tr -d '\r'; }
@@ -53,7 +63,9 @@ else
   stop() { xcrun simctl terminate "$sim" "$app"; }
   state() { cat "$data/Documents/simulator-state" 2>/dev/null; }
 fi
-for expected in PENDING UNCONFIRMED MISSING PASS; do
+phases=(PENDING UNCONFIRMED MISSING ACKED PASS)
+if [[ $native_version == legacy ]]; then phases=(PASS); fi
+for expected in "${phases[@]}"; do
   launch
   for i in {1..90}; do
     actual=$(state || true)

@@ -23,7 +23,8 @@ let package = Package(
             dependencies: [
                 .product(name: "ZIPFoundation", package: "ZIPFoundation")
             ],
-            path: "ios/ZipFoundationSupport"
+            path: "ios/ZipFoundationSupport",
+            resources: [.copy("Bridge/public/codepush-ready.js")]
         ),
         .target(
             name: "CodePushPlugin",

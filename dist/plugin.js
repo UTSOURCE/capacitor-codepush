@@ -94,6 +94,19 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
     })(exports.InstallMode || (exports.InstallMode = {}));
 
     // Type definitions for Apache Cordova CodePush plugin.
+    // Keep these values aligned with the Android and iOS deployment report formats.
+    var ReportStatus;
+    (function (ReportStatus) {
+        ReportStatus[ReportStatus["STORE_VERSION"] = 0] = "STORE_VERSION";
+        ReportStatus[ReportStatus["UPDATE_CONFIRMED"] = 1] = "UPDATE_CONFIRMED";
+        ReportStatus[ReportStatus["UPDATE_ROLLED_BACK"] = 2] = "UPDATE_ROLLED_BACK";
+    })(ReportStatus || (ReportStatus = {}));
+    // Capacitor uses these native method headers to dispatch plugin proxy calls.
+    function supportsNativeDiff() {
+        var _a, _b;
+        const runtime = core.Capacitor;
+        return ((_b = (_a = runtime.PluginHeaders) === null || _a === void 0 ? void 0 : _a.find(plugin => plugin.name === "CodePush")) === null || _b === void 0 ? void 0 : _b.methods.some(method => method.name === "mergeDiff")) === true;
+    }
     const CodePush$1 = /*#__PURE__*/ core.registerPlugin("CodePush");
 
     /**
@@ -337,6 +350,304 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
      */
     class Package {
     }
+
+    /**
+     * Defines a local package.
+     *
+     * !! THIS TYPE IS READ FROM NATIVE CODE AS WELL. ANY CHANGES TO THIS INTERFACE NEEDS TO BE UPDATED IN NATIVE CODE !!
+     */
+    class LocalPackage extends Package {
+        /**
+         * Applies this package to the application. The application will be reloaded with this package and on every application launch this package will be loaded.
+         * On the first run after the update, the application will wait for a codePush.notifyApplicationReady() call. Once this call is made, the install operation is considered a success.
+         * Otherwise, the install operation will be marked as failed, and the application is reverted to its previous version on the next run.
+         *
+         * @param installOptions Optional parameter used for customizing the installation behavior.
+         */
+        async install(installOptions) {
+            if (LocalPackage.installing)
+                throw new Error("A CodePush installation is already in progress.");
+            LocalPackage.installing = true;
+            let candidate;
+            const archive = this.downloadId;
+            try {
+                CodePushUtil.logMessage("Installing update");
+                const options = Object.assign({}, installOptions);
+                CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), options);
+                const unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
+                try {
+                    await CodePush$1.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
+                }
+                catch (error) {
+                    throw new Error("Could not unzip package: " + CodePushUtil.getErrorMessage(error));
+                }
+                candidate = LocalPackage.VersionsDir + "/" + CodePushUtil.createOperationId();
+                const deploymentResult = await LocalPackage.handleDeployment(candidate);
+                await this.verifyPackage(deploymentResult);
+                const startLocation = deploymentResult.deployDir;
+                await CodePush$1.preInstall({ startLocation });
+                const packageMetadata = await this.createPackageMetadata(startLocation);
+                const installMode = this.isMandatory ? options.mandatoryInstallMode : options.installMode;
+                await CodePush$1.install({
+                    startLocation,
+                    installMode,
+                    minimumBackgroundDuration: options.minimumBackgroundDuration,
+                    packageMetadata: JSON.stringify(packageMetadata),
+                    downloadId: archive,
+                });
+                this.downloadId = undefined;
+                this.localPath = startLocation;
+                CodePushUtil.logMessage("Install succeeded.");
+                return installMode;
+            }
+            catch (error) {
+                if (this.deploymentKey && this.label) {
+                    try {
+                        await CodePush$1.reportFailed({
+                            statusReport: { status: ReportStatus.UPDATE_ROLLED_BACK, label: this.label,
+                                appVersion: this.appVersion, deploymentKey: this.deploymentKey },
+                            sendNow: true
+                        });
+                    }
+                    catch (_a) {
+                        CodePushUtil.logMessage("Could not persist the failed installation report.");
+                    }
+                }
+                if (candidate)
+                    await FileUtil.deleteDataDirectory(candidate).catch(() => { });
+                if (archive) {
+                    await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Cache, path: "codepush/" + archive + ".zip" }).catch(() => { });
+                    this.downloadId = undefined;
+                }
+                throw error;
+            }
+            finally {
+                LocalPackage.installing = false;
+            }
+        }
+        async verifyPackage({ deployDir, isDiffUpdate }) {
+            var _a;
+            CodePushUtil.logMessage(isDiffUpdate ? "Applying diff update" : "Applying full update");
+            const publicKey = (_a = (await CodePush$1.getPublicKey())) === null || _a === void 0 ? void 0 : _a.value;
+            const signaturePath = deployDir + "/public/.codepushrelease";
+            const signature = await FileUtil.fileExists(filesystem.Directory.Data, signaturePath)
+                ? await FileUtil.readFile(filesystem.Directory.Data, signaturePath)
+                : null;
+            if (publicKey && !signature)
+                throw new Error("The update is missing its required signature.");
+            const hash = await CodePush$1.getPackageHash({ path: deployDir });
+            if (!this.packageHash || hash.value !== this.packageHash) {
+                throw new Error("The update contents failed the data integrity check.");
+            }
+            if (publicKey) {
+                const signedHash = await CodePush$1.decodeSignature({ publicKey, signature });
+                if (signedHash.value !== this.packageHash)
+                    throw new Error("The update contents failed the code signing check.");
+            }
+        }
+        static async handleDeployment(newPackageLocation) {
+            const manifestFile = {
+                directory: filesystem.Directory.Data,
+                path: LocalPackage.DownloadUnzipDir + "/" + LocalPackage.DiffManifestFile
+            };
+            const isDiffUpdate = await FileUtil.fileExists(manifestFile.directory, manifestFile.path);
+            if (!(await FileUtil.directoryExists(filesystem.Directory.Data, LocalPackage.VersionsDir))) {
+                // If directory not exists, create recursive folder
+                await filesystem.Filesystem.mkdir({
+                    path: LocalPackage.VersionsDir,
+                    directory: filesystem.Directory.Data,
+                    recursive: true
+                });
+            }
+            if (isDiffUpdate) {
+                await LocalPackage.handleDiffDeployment(newPackageLocation, manifestFile);
+            }
+            else {
+                await LocalPackage.handleCleanDeployment(newPackageLocation);
+            }
+            return { deployDir: newPackageLocation, isDiffUpdate };
+        }
+        async createPackageMetadata(startLocation) {
+            const [nativeBuildTime, appVersion] = await Promise.all([
+                NativeAppInfo.getApplicationBuildTime(),
+                NativeAppInfo.getApplicationVersion(),
+            ]);
+            return {
+                nativeBuildTime,
+                localPath: startLocation,
+                appVersion,
+                deploymentKey: this.deploymentKey,
+                description: this.description,
+                isMandatory: this.isMandatory,
+                packageSize: this.packageSize,
+                label: this.label,
+                packageHash: this.packageHash,
+                isFirstRun: false,
+                failedInstall: false,
+                install: undefined
+            };
+        }
+        static async handleCleanDeployment(newPackageLocation) {
+            // no diff manifest
+            const source = { directory: filesystem.Directory.Data, path: LocalPackage.DownloadUnzipDir };
+            const target = { directory: filesystem.Directory.Data, path: newPackageLocation };
+            // TODO: create destination directory if it doesn't exist
+            return FileUtil.copyDirectoryEntriesTo(source, target);
+        }
+        static async handleDiffDeployment(candidate, manifest) {
+            const parsed = JSON.parse(await FileUtil.readFile(manifest.directory, manifest.path));
+            if (!Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.deletedFiles) || !parsed.deletedFiles.every(file => typeof file === "string" && file.length > 0 && !/[\\:\u0000]/.test(file) &&
+                file.split("/").every(segment => segment && segment !== "." && segment !== ".."))) {
+                throw new Error("Invalid differential update manifest.");
+            }
+            await CodePush$1.mergeDiff({ candidate, deletedFiles: parsed.deletedFiles });
+        }
+        /**
+        * Writes the given local package information to the current package information file.
+        * @param packageInfoMetadata The object to serialize.
+        * @param callback In case of an error, this function will be called with the error as the fist parameter.
+        */
+        static writeCurrentPackageInformation(packageInfoMetadata, callback) {
+            var content = JSON.stringify(packageInfoMetadata);
+            FileUtil.writeStringToDataFile(content, LocalPackage.RootDir + "/" + LocalPackage.PackageInfoFile, true, callback);
+        }
+        /**
+         * Backs up the current package information to the old package information file.
+         * This file is used for recovery in case of an update going wrong.
+         * @param callback In case of an error, this function will be called with the error as the fist parameter.
+         */
+        static async backupPackageInformationFile() {
+            const currentPackagePath = LocalPackage.RootDir + "/" + LocalPackage.PackageInfoFile;
+            if (!(await FileUtil.fileExists(filesystem.Directory.Data, currentPackagePath))) {
+                return;
+            }
+            const source = {
+                directory: filesystem.Directory.Data,
+                path: currentPackagePath
+            };
+            const destination = {
+                directory: filesystem.Directory.Data,
+                path: LocalPackage.RootDir + "/" + LocalPackage.OldPackageInfoFile
+            };
+            return FileUtil.copy(source, destination);
+        }
+        /**
+         * Get the previous package information.
+         *
+         * @param packageSuccess Callback invoked with the old package information.
+         * @param packageError Optional callback invoked in case of an error.
+         */
+        static getOldPackage(packageSuccess, packageError) {
+            LocalPackage.getPackage(LocalPackage.OldPackageInfoFile, packageSuccess, packageError);
+        }
+        /**
+         * Reads package information from a given file.
+         *
+         * @param packageFile The package file name.
+         * @param packageSuccess Callback invoked with the package information.
+         * @param packageError Optional callback invoked in case of an error.
+         */
+        static async getPackage(packageFile, packageSuccess, packageError) {
+            var handleError = (e) => {
+                packageError && packageError(new Error("Cannot read package information. " + CodePushUtil.getErrorMessage(e)));
+            };
+            try {
+                const packagePath = LocalPackage.RootDir + "/" + packageFile;
+                if (!(await FileUtil.fileExists(filesystem.Directory.Data, packagePath))) {
+                    packageError &&
+                        packageError(new Error("Package information file does not exist."));
+                    return;
+                }
+                const content = await FileUtil.readDataFile(packagePath);
+                const packageInfo = JSON.parse(content);
+                LocalPackage.getLocalPackageFromMetadata(packageInfo).then(packageSuccess, packageError);
+            }
+            catch (e) {
+                handleError(e);
+            }
+        }
+        static async getLocalPackageFromMetadata(metadata) {
+            if (!metadata) {
+                throw new Error("Invalid package metadata.");
+            }
+            const installFailed = await NativeAppInfo.isFailedUpdate(metadata.packageHash);
+            const isFirstRun = await NativeAppInfo.isFirstRun(metadata.packageHash);
+            const localPackage = new LocalPackage();
+            localPackage.appVersion = metadata.appVersion;
+            localPackage.deploymentKey = metadata.deploymentKey;
+            localPackage.description = metadata.description;
+            localPackage.isMandatory = metadata.isMandatory;
+            localPackage.failedInstall = installFailed;
+            localPackage.isFirstRun = isFirstRun;
+            localPackage.label = metadata.label;
+            localPackage.localPath = metadata.localPath;
+            localPackage.packageHash = metadata.packageHash;
+            localPackage.packageSize = metadata.packageSize;
+            return localPackage;
+        }
+        static getCurrentOrDefaultPackage() {
+            return LocalPackage.getPackageInfoOrDefault(LocalPackage.PackageInfoFile);
+        }
+        static async getOldOrDefaultPackage() {
+            return LocalPackage.getPackageInfoOrDefault(LocalPackage.OldPackageInfoFile);
+        }
+        static async getPackageInfoOrDefault(packageFile) {
+            return new Promise((resolve, reject) => {
+                const packageFailure = async () => {
+                    /**
+                     * For the default package we need the app version,
+                     * and ideally the hash of the binary contents.
+                     */
+                    let appVersion;
+                    try {
+                        appVersion = await NativeAppInfo.getApplicationVersion();
+                    }
+                    catch (appVersionError) {
+                        CodePushUtil.logError("Could not get application version." + appVersionError);
+                        reject(appVersionError);
+                        return;
+                    }
+                    const defaultPackage = new LocalPackage();
+                    defaultPackage.appVersion = appVersion;
+                    try {
+                        defaultPackage.packageHash = await NativeAppInfo.getBinaryHash();
+                    }
+                    catch (binaryHashError) {
+                        CodePushUtil.logError("Could not get binary hash." + binaryHashError);
+                    }
+                    resolve(defaultPackage);
+                };
+                LocalPackage.getPackage(packageFile, resolve, packageFailure);
+            });
+        }
+        static getPackageInfoOrNull(packageFile, packageSuccess, packageError) {
+            LocalPackage.getPackage(packageFile, packageSuccess, packageSuccess.bind(null, null));
+        }
+        /**
+         * Returns the default options for the CodePush install operation.
+         * If the options are not defined yet, the static DefaultInstallOptions member will be instantiated.
+         */
+        static getDefaultInstallOptions() {
+            if (!LocalPackage.DefaultInstallOptions) {
+                LocalPackage.DefaultInstallOptions = {
+                    installMode: exports.InstallMode.ON_NEXT_RESTART,
+                    minimumBackgroundDuration: 0,
+                    mandatoryInstallMode: exports.InstallMode.IMMEDIATE
+                };
+            }
+            return LocalPackage.DefaultInstallOptions;
+        }
+    }
+    LocalPackage.RootDir = "codepush";
+    LocalPackage.DownloadDir = LocalPackage.RootDir + "/download";
+    LocalPackage.DownloadUnzipDir = LocalPackage.DownloadDir + "/unzipped";
+    LocalPackage.DeployDir = LocalPackage.RootDir + "/deploy";
+    LocalPackage.VersionsDir = LocalPackage.DeployDir + "/versions";
+    LocalPackage.PackageUpdateFileName = "update.zip";
+    LocalPackage.PackageInfoFile = "currentPackage.json";
+    LocalPackage.OldPackageInfoFile = "oldPackage.json";
+    LocalPackage.DiffManifestFile = "hotcodepush.json";
+    LocalPackage.installing = false;
 
     /**
      * XMLHttpRequest-based implementation of Http.Requester.
@@ -604,387 +915,6 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
     Sdk.sendingDownloads = new Set();
 
     /**
-     * Defines a local package.
-     *
-     * !! THIS TYPE IS READ FROM NATIVE CODE AS WELL. ANY CHANGES TO THIS INTERFACE NEEDS TO BE UPDATED IN NATIVE CODE !!
-     */
-    class LocalPackage extends Package {
-        /**
-         * Applies this package to the application. The application will be reloaded with this package and on every application launch this package will be loaded.
-         * On the first run after the update, the application will wait for a codePush.notifyApplicationReady() call. Once this call is made, the install operation is considered a success.
-         * Otherwise, the install operation will be marked as failed, and the application is reverted to its previous version on the next run.
-         *
-         * @param installOptions Optional parameter used for customizing the installation behavior.
-         */
-        async install(installOptions) {
-            if (LocalPackage.installing)
-                throw new Error("A CodePush installation is already in progress.");
-            LocalPackage.installing = true;
-            let candidate;
-            const archive = this.downloadId;
-            try {
-                CodePushUtil.logMessage("Installing update");
-                const options = Object.assign({}, installOptions);
-                CodePushUtil.copyUnassignedMembers(LocalPackage.getDefaultInstallOptions(), options);
-                const unzipDir = await FileUtil.cleanDataDirectory(LocalPackage.DownloadUnzipDir);
-                try {
-                    await CodePush$1.unzip({ zipFile: this.localPath, targetDirectory: unzipDir });
-                }
-                catch (error) {
-                    throw new Error("Could not unzip package: " + CodePushUtil.getErrorMessage(error));
-                }
-                candidate = LocalPackage.VersionsDir + "/" + CodePushUtil.createOperationId();
-                const deploymentResult = await LocalPackage.handleDeployment(candidate);
-                await this.verifyPackage(deploymentResult);
-                const startLocation = deploymentResult.deployDir;
-                await CodePush$1.preInstall({ startLocation });
-                const packageMetadata = await this.createPackageMetadata(startLocation);
-                const installMode = this.isMandatory ? options.mandatoryInstallMode : options.installMode;
-                await CodePush$1.install({
-                    startLocation,
-                    installMode,
-                    minimumBackgroundDuration: options.minimumBackgroundDuration,
-                    packageMetadata: JSON.stringify(packageMetadata),
-                    downloadId: archive,
-                });
-                this.downloadId = undefined;
-                this.localPath = startLocation;
-                CodePushUtil.logMessage("Install succeeded.");
-                return installMode;
-            }
-            catch (error) {
-                if (candidate)
-                    await FileUtil.deleteDataDirectory(candidate).catch(() => { });
-                if (archive) {
-                    await filesystem.Filesystem.deleteFile({ directory: filesystem.Directory.Cache, path: "codepush/" + archive + ".zip" }).catch(() => { });
-                    this.downloadId = undefined;
-                }
-                Sdk.reportStatusDeploy(this, acquisitionSdk.AcquisitionStatus.DeploymentFailed, this.deploymentKey);
-                throw error;
-            }
-            finally {
-                LocalPackage.installing = false;
-            }
-        }
-        verifyPackage(deploymentResult) {
-            return new Promise((resolve, reject) => {
-                var deployDir = deploymentResult.deployDir;
-                var verificationFail = (error) => {
-                    reject(error);
-                };
-                var verify = (isSignatureVerificationEnabled, isSignatureAppearedInBundle, publicKey, signature) => {
-                    if (isSignatureVerificationEnabled) {
-                        if (isSignatureAppearedInBundle) {
-                            this.verifyHash(deployDir, this.packageHash, verificationFail, () => {
-                                this.verifySignature(deployDir, this.packageHash, publicKey, signature, verificationFail, resolve);
-                            });
-                        }
-                        else {
-                            var errorMessage = "Error! Public key was provided but there is no JWT signature within app bundle to verify. " +
-                                "Possible reasons, why that might happen: \n" +
-                                "1. You've been released CodePush bundle update using version of CodePush CLI that is not support code signing.\n" +
-                                "2. You've been released CodePush bundle update without providing --privateKeyPath option.";
-                            reject(new Error(errorMessage));
-                        }
-                    }
-                    else {
-                        if (isSignatureAppearedInBundle) {
-                            CodePushUtil.logMessage("Warning! JWT signature exists in codepush update but code integrity check couldn't be performed because there is no public key configured. " +
-                                "Please ensure that public key is properly configured within your application.");
-                            // verifyHash
-                            this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
-                        }
-                        else {
-                            this.verifyHash(deployDir, this.packageHash, verificationFail, resolve);
-                        }
-                    }
-                };
-                if (deploymentResult.isDiffUpdate) {
-                    CodePushUtil.logMessage("Applying diff update");
-                }
-                else {
-                    CodePushUtil.logMessage("Applying full update");
-                }
-                var isSignatureVerificationEnabled, isSignatureAppearedInBundle;
-                var publicKey;
-                this.getPublicKey((error, publicKeyResult) => {
-                    if (error) {
-                        reject(new Error("Error reading public key. " + error));
-                        return;
-                    }
-                    publicKey = publicKeyResult;
-                    isSignatureVerificationEnabled = !!publicKey;
-                    this.getSignatureFromUpdate(deploymentResult.deployDir, (error, signature) => {
-                        if (error) {
-                            reject(new Error("Error reading signature from update. " + error));
-                            return;
-                        }
-                        isSignatureAppearedInBundle = !!signature;
-                        verify(isSignatureVerificationEnabled, isSignatureAppearedInBundle, publicKey, signature);
-                    });
-                });
-            });
-        }
-        getPublicKey(callback) {
-            var success = (publicKey) => {
-                callback(null, publicKey);
-            };
-            var fail = (error) => {
-                callback(error, null);
-            };
-            CodePush$1.getPublicKey().then(result => success(result.value || null), fail);
-        }
-        async getSignatureFromUpdate(deployDir, callback) {
-            const filePath = deployDir + "/public/.codepushrelease";
-            if (!await FileUtil.fileExists(filesystem.Directory.Data, filePath)) {
-                // signature absents in the bundle
-                callback(null, null);
-                return;
-            }
-            try {
-                const signature = await FileUtil.readFile(filesystem.Directory.Data, filePath);
-                callback(null, signature);
-            }
-            catch (error) {
-                // error reading signature file from bundle
-                callback(error, null);
-            }
-        }
-        verifyHash(deployDir, newUpdateHash, errorCallback, successCallback) {
-            var packageHashSuccess = (computedHash) => {
-                if (computedHash !== newUpdateHash) {
-                    errorCallback(new Error("The update contents failed the data integrity check."));
-                    return;
-                }
-                CodePushUtil.logMessage("The update contents succeeded the data integrity check.");
-                successCallback();
-            };
-            var packageHashFail = (error) => {
-                errorCallback(new Error("Unable to compute hash for package: " + error));
-            };
-            CodePushUtil.logMessage("Verifying hash for folder path: " + deployDir);
-            CodePush$1.getPackageHash({ path: deployDir }).then(result => packageHashSuccess(result.value), packageHashFail);
-        }
-        verifySignature(deployDir, newUpdateHash, publicKey, signature, errorCallback, successCallback) {
-            var decodeSignatureSuccess = (contentHash) => {
-                if (contentHash !== newUpdateHash) {
-                    errorCallback(new Error("The update contents failed the code signing check."));
-                    return;
-                }
-                CodePushUtil.logMessage("The update contents succeeded the code signing check.");
-                successCallback();
-            };
-            var decodeSignatureFail = (error) => {
-                errorCallback(new Error("Unable to verify signature for package: " + error));
-            };
-            CodePushUtil.logMessage("Verifying signature for folder path: " + deployDir);
-            CodePush$1.decodeSignature({ publicKey, signature }).then(result => decodeSignatureSuccess(result.value), decodeSignatureFail);
-        }
-        static async handleDeployment(newPackageLocation) {
-            const manifestFile = {
-                directory: filesystem.Directory.Data,
-                path: LocalPackage.DownloadUnzipDir + "/" + LocalPackage.DiffManifestFile
-            };
-            const isDiffUpdate = await FileUtil.fileExists(manifestFile.directory, manifestFile.path);
-            if (!(await FileUtil.directoryExists(filesystem.Directory.Data, LocalPackage.VersionsDir))) {
-                // If directory not exists, create recursive folder
-                await filesystem.Filesystem.mkdir({
-                    path: LocalPackage.VersionsDir,
-                    directory: filesystem.Directory.Data,
-                    recursive: true
-                });
-            }
-            if (isDiffUpdate) {
-                await LocalPackage.handleDiffDeployment(newPackageLocation, manifestFile);
-            }
-            else {
-                await LocalPackage.handleCleanDeployment(newPackageLocation);
-            }
-            return { deployDir: newPackageLocation, isDiffUpdate };
-        }
-        async createPackageMetadata(startLocation) {
-            const [nativeBuildTime, appVersion] = await Promise.all([
-                NativeAppInfo.getApplicationBuildTime(),
-                NativeAppInfo.getApplicationVersion(),
-            ]);
-            return {
-                nativeBuildTime,
-                localPath: startLocation,
-                appVersion,
-                deploymentKey: this.deploymentKey,
-                description: this.description,
-                isMandatory: this.isMandatory,
-                packageSize: this.packageSize,
-                label: this.label,
-                packageHash: this.packageHash,
-                isFirstRun: false,
-                failedInstall: false,
-                install: undefined
-            };
-        }
-        static async handleCleanDeployment(newPackageLocation) {
-            // no diff manifest
-            const source = { directory: filesystem.Directory.Data, path: LocalPackage.DownloadUnzipDir };
-            const target = { directory: filesystem.Directory.Data, path: newPackageLocation };
-            // TODO: create destination directory if it doesn't exist
-            return FileUtil.copyDirectoryEntriesTo(source, target);
-        }
-        static async handleDiffDeployment(candidate, manifest) {
-            const parsed = JSON.parse(await FileUtil.readFile(manifest.directory, manifest.path));
-            if (!Array.isArray(parsed === null || parsed === void 0 ? void 0 : parsed.deletedFiles) || !parsed.deletedFiles.every(file => typeof file === "string" && file.length > 0 && !/[\\:\u0000]/.test(file) &&
-                file.split("/").every(segment => segment && segment !== "." && segment !== ".."))) {
-                throw new Error("Invalid differential update manifest.");
-            }
-            await CodePush$1.mergeDiff({ candidate, deletedFiles: parsed.deletedFiles });
-        }
-        /**
-        * Writes the given local package information to the current package information file.
-        * @param packageInfoMetadata The object to serialize.
-        * @param callback In case of an error, this function will be called with the error as the fist parameter.
-        */
-        static writeCurrentPackageInformation(packageInfoMetadata, callback) {
-            var content = JSON.stringify(packageInfoMetadata);
-            FileUtil.writeStringToDataFile(content, LocalPackage.RootDir + "/" + LocalPackage.PackageInfoFile, true, callback);
-        }
-        /**
-         * Backs up the current package information to the old package information file.
-         * This file is used for recovery in case of an update going wrong.
-         * @param callback In case of an error, this function will be called with the error as the fist parameter.
-         */
-        static async backupPackageInformationFile() {
-            const currentPackagePath = LocalPackage.RootDir + "/" + LocalPackage.PackageInfoFile;
-            if (!(await FileUtil.fileExists(filesystem.Directory.Data, currentPackagePath))) {
-                return;
-            }
-            const source = {
-                directory: filesystem.Directory.Data,
-                path: currentPackagePath
-            };
-            const destination = {
-                directory: filesystem.Directory.Data,
-                path: LocalPackage.RootDir + "/" + LocalPackage.OldPackageInfoFile
-            };
-            return FileUtil.copy(source, destination);
-        }
-        /**
-         * Get the previous package information.
-         *
-         * @param packageSuccess Callback invoked with the old package information.
-         * @param packageError Optional callback invoked in case of an error.
-         */
-        static getOldPackage(packageSuccess, packageError) {
-            LocalPackage.getPackage(LocalPackage.OldPackageInfoFile, packageSuccess, packageError);
-        }
-        /**
-         * Reads package information from a given file.
-         *
-         * @param packageFile The package file name.
-         * @param packageSuccess Callback invoked with the package information.
-         * @param packageError Optional callback invoked in case of an error.
-         */
-        static async getPackage(packageFile, packageSuccess, packageError) {
-            var handleError = (e) => {
-                packageError && packageError(new Error("Cannot read package information. " + CodePushUtil.getErrorMessage(e)));
-            };
-            try {
-                const packagePath = LocalPackage.RootDir + "/" + packageFile;
-                if (!(await FileUtil.fileExists(filesystem.Directory.Data, packagePath))) {
-                    packageError &&
-                        packageError(new Error("Package information file does not exist."));
-                    return;
-                }
-                const content = await FileUtil.readDataFile(packagePath);
-                const packageInfo = JSON.parse(content);
-                LocalPackage.getLocalPackageFromMetadata(packageInfo).then(packageSuccess, packageError);
-            }
-            catch (e) {
-                handleError(e);
-            }
-        }
-        static async getLocalPackageFromMetadata(metadata) {
-            if (!metadata) {
-                throw new Error("Invalid package metadata.");
-            }
-            const installFailed = await NativeAppInfo.isFailedUpdate(metadata.packageHash);
-            const isFirstRun = await NativeAppInfo.isFirstRun(metadata.packageHash);
-            const localPackage = new LocalPackage();
-            localPackage.appVersion = metadata.appVersion;
-            localPackage.deploymentKey = metadata.deploymentKey;
-            localPackage.description = metadata.description;
-            localPackage.isMandatory = metadata.isMandatory;
-            localPackage.failedInstall = installFailed;
-            localPackage.isFirstRun = isFirstRun;
-            localPackage.label = metadata.label;
-            localPackage.localPath = metadata.localPath;
-            localPackage.packageHash = metadata.packageHash;
-            localPackage.packageSize = metadata.packageSize;
-            return localPackage;
-        }
-        static getCurrentOrDefaultPackage() {
-            return LocalPackage.getPackageInfoOrDefault(LocalPackage.PackageInfoFile);
-        }
-        static async getOldOrDefaultPackage() {
-            return LocalPackage.getPackageInfoOrDefault(LocalPackage.OldPackageInfoFile);
-        }
-        static async getPackageInfoOrDefault(packageFile) {
-            return new Promise((resolve, reject) => {
-                const packageFailure = async () => {
-                    /**
-                     * For the default package we need the app version,
-                     * and ideally the hash of the binary contents.
-                     */
-                    let appVersion;
-                    try {
-                        appVersion = await NativeAppInfo.getApplicationVersion();
-                    }
-                    catch (appVersionError) {
-                        CodePushUtil.logError("Could not get application version." + appVersionError);
-                        reject(appVersionError);
-                        return;
-                    }
-                    const defaultPackage = new LocalPackage();
-                    defaultPackage.appVersion = appVersion;
-                    try {
-                        defaultPackage.packageHash = await NativeAppInfo.getBinaryHash();
-                    }
-                    catch (binaryHashError) {
-                        CodePushUtil.logError("Could not get binary hash." + binaryHashError);
-                    }
-                    resolve(defaultPackage);
-                };
-                LocalPackage.getPackage(packageFile, resolve, packageFailure);
-            });
-        }
-        static getPackageInfoOrNull(packageFile, packageSuccess, packageError) {
-            LocalPackage.getPackage(packageFile, packageSuccess, packageSuccess.bind(null, null));
-        }
-        /**
-         * Returns the default options for the CodePush install operation.
-         * If the options are not defined yet, the static DefaultInstallOptions member will be instantiated.
-         */
-        static getDefaultInstallOptions() {
-            if (!LocalPackage.DefaultInstallOptions) {
-                LocalPackage.DefaultInstallOptions = {
-                    installMode: exports.InstallMode.ON_NEXT_RESTART,
-                    minimumBackgroundDuration: 0,
-                    mandatoryInstallMode: exports.InstallMode.IMMEDIATE
-                };
-            }
-            return LocalPackage.DefaultInstallOptions;
-        }
-    }
-    LocalPackage.RootDir = "codepush";
-    LocalPackage.DownloadDir = LocalPackage.RootDir + "/download";
-    LocalPackage.DownloadUnzipDir = LocalPackage.DownloadDir + "/unzipped";
-    LocalPackage.DeployDir = LocalPackage.RootDir + "/deploy";
-    LocalPackage.VersionsDir = LocalPackage.DeployDir + "/versions";
-    LocalPackage.PackageUpdateFileName = "update.zip";
-    LocalPackage.PackageInfoFile = "currentPackage.json";
-    LocalPackage.OldPackageInfoFile = "oldPackage.json";
-    LocalPackage.DiffManifestFile = "hotcodepush.json";
-    LocalPackage.installing = false;
-
-    /**
      * Defines a remote package, which represents an update package available for download.
      */
     class RemotePackage extends Package {
@@ -1159,6 +1089,9 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
      * - getting information about the currently deployed package
      */
     class CodePush {
+        constructor() {
+            this.sendingDeployments = new Set();
+        }
         /**
          * Notifies the plugin that the update operation succeeded and that the application is ready.
          * Calling this function is required on the first run after an update. On every subsequent application run, calling this function is a noop.
@@ -1183,52 +1116,40 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          * Reports an application status back to the server.
          * !!! This function is called from the native side, please make changes accordingly. !!!
          */
-        reportStatus(status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey) {
-            if (((!label && appVersion === lastVersionLabelOrAppVersion) || label === lastVersionLabelOrAppVersion)
-                && deploymentKey === lastVersionDeploymentKey) {
-                void CodePush$1.reportSucceeded({ statusReport: { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey } });
-                // No-op since the new appVersion and label is exactly the same as the previous
-                // (the app might have been updated via a direct or HockeyApp deployment).
+        async reportStatus(status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey) {
+            const failure = status === ReportStatus.UPDATE_ROLLED_BACK;
+            if (!failure && status !== ReportStatus.STORE_VERSION && status !== ReportStatus.UPDATE_CONFIRMED)
                 return;
+            const report = { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey };
+            const identity = JSON.stringify([status, label, appVersion, deploymentKey]);
+            if (this.sendingDeployments.has(identity))
+                return;
+            this.sendingDeployments.add(identity);
+            try {
+                const sameVersion = (label || appVersion) === lastVersionLabelOrAppVersion && deploymentKey === lastVersionDeploymentKey;
+                if (failure || !sameVersion) {
+                    const pkg = status === ReportStatus.STORE_VERSION ? null : {
+                        label, appVersion, deploymentKey, description: null, isMandatory: false,
+                        packageHash: null, packageSize: null, failedInstall: false
+                    };
+                    try {
+                        await new Promise((resolve, reject) => {
+                            void Sdk.reportStatusDeploy(pkg, failure ? acquisitionSdk.AcquisitionStatus.DeploymentFailed : acquisitionSdk.AcquisitionStatus.DeploymentSucceeded, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, error => error ? reject(error) : resolve()).catch(reject);
+                        });
+                    }
+                    catch (_a) {
+                        // Earlier native versions remove retry records before invoking this callback.
+                        await CodePush$1.reportFailed({ statusReport: report });
+                        return;
+                    }
+                }
+                await CodePush$1.reportSucceeded({ statusReport: report });
             }
-            var createPackageForReporting = (label, appVersion) => {
-                return {
-                    /* The SDK only reports the label and appVersion.
-                       The rest of the properties are added for type safety. */
-                    label, appVersion, deploymentKey,
-                    description: null, isMandatory: false,
-                    packageHash: null, packageSize: null,
-                    failedInstall: false
-                };
-            };
-            var reportDone = (error) => {
-                var reportArgs = {
-                    status,
-                    label,
-                    appVersion,
-                    deploymentKey,
-                    lastVersionLabelOrAppVersion,
-                    lastVersionDeploymentKey
-                };
-                if (error) {
-                    CodePushUtil.logError("Deployment status report failed.", error);
-                    CodePush$1.reportFailed({ statusReport: reportArgs });
-                }
-                else {
-                    CodePushUtil.logMessage("Deployment status reported.");
-                    CodePush$1.reportSucceeded({ statusReport: reportArgs });
-                }
-            };
-            switch (status) {
-                case ReportStatus.STORE_VERSION:
-                    Sdk.reportStatusDeploy(null, acquisitionSdk.AcquisitionStatus.DeploymentSucceeded, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, reportDone);
-                    break;
-                case ReportStatus.UPDATE_CONFIRMED:
-                    Sdk.reportStatusDeploy(createPackageForReporting(label, appVersion), acquisitionSdk.AcquisitionStatus.DeploymentSucceeded, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, reportDone);
-                    break;
-                case ReportStatus.UPDATE_ROLLED_BACK:
-                    Sdk.reportStatusDeploy(createPackageForReporting(label, appVersion), acquisitionSdk.AcquisitionStatus.DeploymentFailed, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, reportDone);
-                    break;
+            catch (_b) {
+                CodePushUtil.logMessage("Could not update the deployment report queue.");
+            }
+            finally {
+                this.sendingDeployments.delete(identity);
             }
         }
         /**
@@ -1266,6 +1187,7 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
          */
         checkForUpdate(querySuccess, queryError, deploymentKey) {
             try {
+                let installedHash;
                 const callback = async (error, remotePackageOrUpdateNotification) => {
                     if (error) {
                         CodePushUtil.invokeErrorCallback(error, queryError);
@@ -1284,6 +1206,8 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                             else {
                                 /* There is an update available for the current version. */
                                 var remotePackage = remotePackageOrUpdateNotification;
+                                if (installedHash && remotePackage.packageHash === installedHash)
+                                    return appUpToDate();
                                 let installFailed;
                                 try {
                                     installFailed = await NativeAppInfo.isFailedUpdate(remotePackage.packageHash);
@@ -1327,7 +1251,9 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
                             /* TODO : Why ? */
                         }
                         CodePushUtil.logMessage("Checking for update.");
-                        acquisitionManager.queryUpdateWithCurrentPackage(localPackage, callback);
+                        installedHash = localPackage.packageHash;
+                        const request = supportsNativeDiff() ? localPackage : Object.assign(Object.assign({}, localPackage), { packageHash: undefined });
+                        acquisitionManager.queryUpdateWithCurrentPackage(request, callback);
                     }
                     catch (e) {
                         CodePushUtil.invokeErrorCallback(e, queryError);
@@ -1529,16 +1455,6 @@ var capacitorPlugin = (function (exports, acquisitionSdk, filesystem, core, devi
             return CodePush.DefaultUpdateDialogOptions;
         }
     }
-    /**
-     * Defines the application statuses reported from the native layer.
-     * !!! This enum is defined in native code as well, please make changes accordingly. !!!
-     */
-    var ReportStatus;
-    (function (ReportStatus) {
-        ReportStatus[ReportStatus["STORE_VERSION"] = 0] = "STORE_VERSION";
-        ReportStatus[ReportStatus["UPDATE_CONFIRMED"] = 1] = "UPDATE_CONFIRMED";
-        ReportStatus[ReportStatus["UPDATE_ROLLED_BACK"] = 2] = "UPDATE_ROLLED_BACK";
-    })(ReportStatus || (ReportStatus = {}));
     const codePush = new CodePush();
     window.codePush = codePush;
 

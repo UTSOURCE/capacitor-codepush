@@ -26,6 +26,7 @@ jobs:
           xcrun simctl boot "$sim" || true
           xcrun simctl bootstatus "$sim" -b
           SIMULATOR_UDID="$sim" bash test/run-simulator.sh ios
+          SIMULATOR_UDID="$sim" bash test/run-simulator.sh ios legacy
   android:
     runs-on: ubuntu-latest
     timeout-minutes: 35
@@ -45,4 +46,4 @@ jobs:
         with:
           api-level: 31
           arch: x86_64
-          script: bash test/run-simulator.sh android
+          script: bash test/run-simulator.sh android && bash test/run-simulator.sh android legacy

@@ -32,7 +32,12 @@ function load(preflightError, computedHash = 'expected-content', nativeError) {
             getApplicationBuildTime: async () => 'test-build',
             getApplicationVersion: async () => '1.0.0'
         } },
-        './nativeCodePushPlugin': { CodePush: {
+        './nativeCodePushPlugin': { ReportStatus: {UPDATE_ROLLED_BACK: 2}, CodePush: {
+            async reportFailed({statusReport, sendNow}) {
+                assert.equal(statusReport.status, 2);
+                assert.equal(sendNow, true);
+                effects.push('failed-report');
+            },
             unzip: async () => {},
             getPublicKey: async () => ({ value: null }),
             getPackageHash: async () => ({ value: computedHash }),
@@ -62,14 +67,24 @@ function load(preflightError, computedHash = 'expected-content', nativeError) {
     LocalPackage.prototype.verifyPackage = async () => {};
     const pkg = new LocalPackage();
     pkg.packageHash = 'expected-content';
-    return { pkg, effects, verifyPackage };
+    pkg.deploymentKey = 'fixture';
+    pkg.label = 'fixture';
+    return { pkg, effects, verifyPackage, dependencies };
 }
 
 test('a missing entry point preserves stable metadata and prevents native installation', async () => {
     const error = new Error('Could not find start page in package.');
     const { pkg, effects } = load(error);
     await assert.rejects(pkg.install({ installMode: 0 }), error);
-    assert.deepEqual(effects, ['preflight', 'cleanup', 'failed-report']);
+    assert.deepEqual(effects, ['preflight', 'failed-report', 'cleanup']);
+});
+
+test('a queue write failure preserves the original install error and still cleans up', async () => {
+    const failure = new Error('Invalid entry point.');
+    const { pkg, effects, dependencies } = load(failure);
+    dependencies['./nativeCodePushPlugin'].CodePush.reportFailed = async () => { throw new Error('storage unavailable'); };
+    await assert.rejects(pkg.install({ installMode: 0 }), failure);
+    assert.deepEqual(effects, ['preflight', 'cleanup']);
 });
 
 test('a valid package passes preflight before the native metadata commit', async () => {
@@ -83,8 +98,8 @@ test('immediate installation rejects and cleans the candidate when the native co
     const { pkg, effects } = load(undefined, undefined, error);
     await assert.rejects(pkg.install({ installMode: 0 }), error);
     await assert.rejects(pkg.install({ installMode: 0 }), error);
-    assert.deepEqual(effects, ['preflight', 'install', 'cleanup', 'failed-report',
-        'preflight', 'install', 'cleanup', 'failed-report']);
+    assert.deepEqual(effects, ['preflight', 'install', 'failed-report', 'cleanup',
+        'preflight', 'install', 'failed-report', 'cleanup']);
 });
 
 test('an unsigned full package with missing or changed content fails integrity verification', async () => {
@@ -93,6 +108,32 @@ test('an unsigned full package with missing or changed content fails integrity v
         verifyPackage.call(pkg, { deployDir: 'target', isDiffUpdate: false }),
         /data integrity check/
     );
+});
+
+test('a signature lookup failure releases the install lock and a retry succeeds', {timeout: 2000}, async () => {
+    const { pkg, effects, verifyPackage, dependencies } = load();
+    pkg.verifyPackage = verifyPackage;
+    const files = dependencies['./fileUtil'].FileUtil;
+    files.fileExists = async () => { throw new Error('Signature lookup unavailable'); };
+    await assert.rejects(pkg.install({installMode: 0}), /Signature lookup unavailable/);
+    assert.deepEqual(effects, ['failed-report', 'cleanup']);
+    files.fileExists = async () => false;
+    assert.equal(await pkg.install({installMode: 0}), 0);
+});
+
+test('a configured public key requires a signature matching the verified package', async () => {
+    const { pkg, verifyPackage, dependencies } = load();
+    const native = dependencies['./nativeCodePushPlugin'].CodePush;
+    const files = dependencies['./fileUtil'].FileUtil;
+    native.getPublicKey = async () => ({value:'fixture key'});
+    const verify = () => verifyPackage.call(pkg, {deployDir:'target', isDiffUpdate:true});
+    await assert.rejects(verify(), /required signature/);
+    files.fileExists = async () => true;
+    files.readFile = async () => 'fixture signature';
+    native.decodeSignature = async () => ({value:'different content'});
+    await assert.rejects(verify(), /code signing check/);
+    native.decodeSignature = async () => ({value:'expected-content'});
+    await verify();
 });
 
 test('an intact unsigned full package passes integrity verification', async () => {

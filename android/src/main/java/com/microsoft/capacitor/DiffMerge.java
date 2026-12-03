@@ -1,7 +1,7 @@
 package com.microsoft.capacitor;
 
 import android.content.res.AssetManager;
-import java.io.FileNotFoundException;
+
 import java.io.IOException;
 import java.io.InputStream;
 import java.nio.file.Files;
@@ -14,7 +14,11 @@ import org.json.JSONException;
 final class DiffMerge {
     private static void overlay(Path source, Path target, boolean baseline) throws IOException {
         if (Files.isSymbolicLink(source) || Files.isSymbolicLink(target)) throw new IOException("Unexpected symbolic link.");
-        if (Files.isDirectory(source)) {
+        boolean directory = Files.isDirectory(source);
+        if (Files.exists(target, LinkOption.NOFOLLOW_LINKS) && directory != Files.isDirectory(target)) {
+            Utilities.deleteEntryRecursively(target.toFile());
+        }
+        if (directory) {
             Files.createDirectories(target);
             try (java.nio.file.DirectoryStream<Path> entries = Files.newDirectoryStream(source)) {
                 for (Path entry : entries) {
@@ -28,21 +32,19 @@ final class DiffMerge {
         }
     }
 
-    private static void copyAssets(AssetManager assets, String source, Path target) throws IOException {
-        String[] names = assets.list(source);
-        if (names == null) throw new IOException("Missing bundled assets.");
-        if (names.length == 0) {
-            try (InputStream stream = assets.open(source)) {
-                Files.copy(stream, target);
-                return;
-            } catch (FileNotFoundException emptyDirectory) {
-                Files.createDirectory(target);
-                return;
+    private static void copyAssets(AssetManager assets, Path target) throws IOException {
+        // Use the same application asset manifest as getBinaryHash. Library-only bridge assets stay native.
+        Files.createDirectory(target);
+        try {
+            String[] entries = Utilities.getAssetsList(assets, "public", java.util.Collections.singleton(".codepushrelease"));
+            for (String name : entries) {
+                if (!name.startsWith("public/")) continue;
+                Path file = target.resolve(name.substring("public/".length()));
+                Files.createDirectories(file.getParent());
+                try (InputStream stream = assets.open(name)) { Files.copy(stream, file); }
             }
-        }
-        Files.createDirectories(target);
-        for (String name : names) {
-            if (!name.equals(".codepushrelease")) copyAssets(assets, source + "/" + name, target.resolve(name));
+        } catch (ClassNotFoundException invalidManifest) {
+            throw new IOException("Invalid binary asset manifest.", invalidManifest);
         }
     }
 
@@ -67,20 +69,21 @@ final class DiffMerge {
         }
         Files.createDirectory(target);
         if (baseline == null) {
-            copyAssets(assets, "public", target.resolve("public"));
+            copyAssets(assets, target.resolve("public"));
         } else {
             Path source = data.resolve(baseline).toRealPath();
             if (!source.getParent().equals(versions.toRealPath()) || source.equals(target.toRealPath()))
                 throw new IOException("Invalid baseline.");
             overlay(source.resolve("public"), target.resolve("public"), true);
         }
-        Path delta = data.resolve("codepush/download/unzipped/public");
-        if (Files.exists(delta, LinkOption.NOFOLLOW_LINKS)) overlay(delta, target.resolve("public"), false);
+
         for (int i = 0; i < removed.length(); i++) {
             Path file = target.resolve(removed.getString(i));
             if (!file.toFile().getCanonicalFile().toPath().startsWith(target.toRealPath()))
                 throw new IOException("File outside candidate.");
             if (Files.isRegularFile(file, LinkOption.NOFOLLOW_LINKS)) Files.delete(file);
         }
+        Path delta = data.resolve("codepush/download/unzipped/public");
+        if (Files.exists(delta, LinkOption.NOFOLLOW_LINKS)) overlay(delta, target.resolve("public"), false);
     }
 }

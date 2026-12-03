@@ -3,7 +3,7 @@ import { CodePushUtil } from "./codePushUtil";
 import { InstallMode } from "./installMode";
 import { LocalPackage } from "./localPackage";
 import { NativeAppInfo } from "./nativeAppInfo";
-import { CodePush as NativeCodePush } from "./nativeCodePushPlugin";
+import { CodePush as NativeCodePush, ReportStatus, supportsNativeDiff } from "./nativeCodePushPlugin";
 import { RemotePackage } from "./remotePackage";
 import { Sdk } from "./sdk";
 import { SyncStatus } from "./syncStatus";
@@ -16,6 +16,9 @@ import { Dialog } from "@capacitor/dialog";
  * - getting information about the currently deployed package
  */
 class CodePush {
+    constructor() {
+        this.sendingDeployments = new Set();
+    }
     /**
      * Notifies the plugin that the update operation succeeded and that the application is ready.
      * Calling this function is required on the first run after an update. On every subsequent application run, calling this function is a noop.
@@ -40,52 +43,40 @@ class CodePush {
      * Reports an application status back to the server.
      * !!! This function is called from the native side, please make changes accordingly. !!!
      */
-    reportStatus(status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey) {
-        if (((!label && appVersion === lastVersionLabelOrAppVersion) || label === lastVersionLabelOrAppVersion)
-            && deploymentKey === lastVersionDeploymentKey) {
-            void NativeCodePush.reportSucceeded({ statusReport: { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey } });
-            // No-op since the new appVersion and label is exactly the same as the previous
-            // (the app might have been updated via a direct or HockeyApp deployment).
+    async reportStatus(status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey) {
+        const failure = status === ReportStatus.UPDATE_ROLLED_BACK;
+        if (!failure && status !== ReportStatus.STORE_VERSION && status !== ReportStatus.UPDATE_CONFIRMED)
             return;
+        const report = { status, label, appVersion, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey };
+        const identity = JSON.stringify([status, label, appVersion, deploymentKey]);
+        if (this.sendingDeployments.has(identity))
+            return;
+        this.sendingDeployments.add(identity);
+        try {
+            const sameVersion = (label || appVersion) === lastVersionLabelOrAppVersion && deploymentKey === lastVersionDeploymentKey;
+            if (failure || !sameVersion) {
+                const pkg = status === ReportStatus.STORE_VERSION ? null : {
+                    label, appVersion, deploymentKey, description: null, isMandatory: false,
+                    packageHash: null, packageSize: null, failedInstall: false
+                };
+                try {
+                    await new Promise((resolve, reject) => {
+                        void Sdk.reportStatusDeploy(pkg, failure ? AcquisitionStatus.DeploymentFailed : AcquisitionStatus.DeploymentSucceeded, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, error => error ? reject(error) : resolve()).catch(reject);
+                    });
+                }
+                catch (_a) {
+                    // Earlier native versions remove retry records before invoking this callback.
+                    await NativeCodePush.reportFailed({ statusReport: report });
+                    return;
+                }
+            }
+            await NativeCodePush.reportSucceeded({ statusReport: report });
         }
-        var createPackageForReporting = (label, appVersion) => {
-            return {
-                /* The SDK only reports the label and appVersion.
-                   The rest of the properties are added for type safety. */
-                label, appVersion, deploymentKey,
-                description: null, isMandatory: false,
-                packageHash: null, packageSize: null,
-                failedInstall: false
-            };
-        };
-        var reportDone = (error) => {
-            var reportArgs = {
-                status,
-                label,
-                appVersion,
-                deploymentKey,
-                lastVersionLabelOrAppVersion,
-                lastVersionDeploymentKey
-            };
-            if (error) {
-                CodePushUtil.logError("Deployment status report failed.", error);
-                NativeCodePush.reportFailed({ statusReport: reportArgs });
-            }
-            else {
-                CodePushUtil.logMessage("Deployment status reported.");
-                NativeCodePush.reportSucceeded({ statusReport: reportArgs });
-            }
-        };
-        switch (status) {
-            case ReportStatus.STORE_VERSION:
-                Sdk.reportStatusDeploy(null, AcquisitionStatus.DeploymentSucceeded, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, reportDone);
-                break;
-            case ReportStatus.UPDATE_CONFIRMED:
-                Sdk.reportStatusDeploy(createPackageForReporting(label, appVersion), AcquisitionStatus.DeploymentSucceeded, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, reportDone);
-                break;
-            case ReportStatus.UPDATE_ROLLED_BACK:
-                Sdk.reportStatusDeploy(createPackageForReporting(label, appVersion), AcquisitionStatus.DeploymentFailed, deploymentKey, lastVersionLabelOrAppVersion, lastVersionDeploymentKey, reportDone);
-                break;
+        catch (_b) {
+            CodePushUtil.logMessage("Could not update the deployment report queue.");
+        }
+        finally {
+            this.sendingDeployments.delete(identity);
         }
     }
     /**
@@ -123,6 +114,7 @@ class CodePush {
      */
     checkForUpdate(querySuccess, queryError, deploymentKey) {
         try {
+            let installedHash;
             const callback = async (error, remotePackageOrUpdateNotification) => {
                 if (error) {
                     CodePushUtil.invokeErrorCallback(error, queryError);
@@ -141,6 +133,8 @@ class CodePush {
                         else {
                             /* There is an update available for the current version. */
                             var remotePackage = remotePackageOrUpdateNotification;
+                            if (installedHash && remotePackage.packageHash === installedHash)
+                                return appUpToDate();
                             let installFailed;
                             try {
                                 installFailed = await NativeAppInfo.isFailedUpdate(remotePackage.packageHash);
@@ -184,7 +178,9 @@ class CodePush {
                         /* TODO : Why ? */
                     }
                     CodePushUtil.logMessage("Checking for update.");
-                    acquisitionManager.queryUpdateWithCurrentPackage(localPackage, callback);
+                    installedHash = localPackage.packageHash;
+                    const request = supportsNativeDiff() ? localPackage : Object.assign(Object.assign({}, localPackage), { packageHash: undefined });
+                    acquisitionManager.queryUpdateWithCurrentPackage(request, callback);
                 }
                 catch (e) {
                     CodePushUtil.invokeErrorCallback(e, queryError);
@@ -386,16 +382,6 @@ class CodePush {
         return CodePush.DefaultUpdateDialogOptions;
     }
 }
-/**
- * Defines the application statuses reported from the native layer.
- * !!! This enum is defined in native code as well, please make changes accordingly. !!!
- */
-var ReportStatus;
-(function (ReportStatus) {
-    ReportStatus[ReportStatus["STORE_VERSION"] = 0] = "STORE_VERSION";
-    ReportStatus[ReportStatus["UPDATE_CONFIRMED"] = 1] = "UPDATE_CONFIRMED";
-    ReportStatus[ReportStatus["UPDATE_ROLLED_BACK"] = 2] = "UPDATE_ROLLED_BACK";
-})(ReportStatus || (ReportStatus = {}));
 export const codePush = new CodePush();
 window.codePush = codePush;
 //# sourceMappingURL=codePush.js.map

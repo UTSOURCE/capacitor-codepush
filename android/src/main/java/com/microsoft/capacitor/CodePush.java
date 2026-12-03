@@ -89,6 +89,7 @@ public class CodePush extends Plugin {
     @Override
     public void load() {
         super.load();
+        bridge.injectScriptBeforeLoad("codepush-ready.js");
         CodePushPreferences codePushPreferences = new CodePushPreferences(getContext());
         codePushPackageManager = new CodePushPackageManager(getContext(), codePushPreferences);
         codePushReportingManager = new CodePushReportingManager(getActivity(), codePushPreferences);
@@ -451,7 +452,11 @@ public class CodePush extends Plugin {
     public void reportFailed(PluginCall call) {
         try {
             StatusReport statusReport = StatusReport.deserialize(call.getObject("statusReport"));
-            codePushReportingManager.saveFailedReport(statusReport);
+            if (Boolean.TRUE.equals(call.getBoolean("sendNow", false))) {
+                codePushReportingManager.reportStatus(statusReport, bridge.getWebView());
+            } else {
+                codePushReportingManager.saveFailedReport(statusReport);
+            }
             call.resolve();
         } catch (JSONException e) {
             Utilities.logException(e);

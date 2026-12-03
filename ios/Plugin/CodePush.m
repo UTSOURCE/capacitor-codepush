@@ -475,9 +475,12 @@ StatusReport *rollbackStatusReport = nil;
 - (void)reportFailed:(CAPPluginCall *)call {
   NSDictionary *statusReportDict = [call.options objectForKey:@"statusReport"];
   if (statusReportDict) {
-    [CodePushReportingManager
-        saveFailedReport:[[StatusReport alloc]
-                             initWithDictionary:statusReportDict]];
+    StatusReport *report = [[StatusReport alloc] initWithDictionary:statusReportDict];
+    if ([call.options[@"sendNow"] boolValue]) {
+      [CodePushReportingManager reportStatus:report withWebView:self.webView];
+    } else {
+      [CodePushReportingManager saveFailedReport:report];
+    }
   }
   [call resolve];
 }
@@ -649,6 +652,11 @@ StatusReport *rollbackStatusReport = nil;
 }
 
 - (void)load {
+  NSString *script = ZipHelper.readyScript;
+  if (script) {
+    WKUserScript *ready = [[WKUserScript alloc] initWithSource:script injectionTime:WKUserScriptInjectionTimeAtDocumentStart forMainFrameOnly:YES];
+    [self.webView.configuration.userContentController addUserScript:ready];
+  }
   // register for "on resume", "on pause" notifications
   if (![self clearDeploymentsIfBinaryUpdated]) {
     self.activationFailed = YES;

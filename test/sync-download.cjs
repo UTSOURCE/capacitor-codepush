@@ -24,7 +24,7 @@ function moduleExports(file, dependencies) {
 const { SyncStatus } = moduleExports('syncStatus', {});
 const { InstallMode } = moduleExports('installMode', {});
 
-function loadSync(dialog = {}, pending = false) {
+function loadSync(dialog = {}, pending = false, dependencies = {}) {
     const log = [];
     const { codePush } = moduleExports('codePush', {
         'code-push/script/acquisition-sdk': {},
@@ -42,11 +42,39 @@ function loadSync(dialog = {}, pending = false) {
         './nativeCodePushPlugin': {},
         './remotePackage': {},
         './sdk': {},
-        './syncStatus': { SyncStatus }
+        './syncStatus': { SyncStatus },
+        ...dependencies
     });
     codePush.notifyApplicationReady = async () => {};
     return { codePush, log };
 }
+
+test('same-label failures are sent and acknowledged only after success, including concurrent retries', async () => {
+    const events = [];
+    let reply;
+    const { codePush } = loadSync({}, false, {
+        'code-push/script/acquisition-sdk': { AcquisitionStatus: { DeploymentFailed:'failed', DeploymentSucceeded:'succeeded' } },
+        './nativeCodePushPlugin': { ReportStatus: {STORE_VERSION:0, UPDATE_CONFIRMED:1, UPDATE_ROLLED_BACK:2}, CodePush:{
+            async reportSucceeded() { events.push('ack'); },
+            async reportFailed() { events.push('queued'); }
+        }},
+        './sdk': { Sdk: { async reportStatusDeploy(pkg, status, key, previous, previousKey, done) {
+            events.push(status); reply = done;
+        }}}
+    });
+    const args = ['v1','1.0','fixture','v1','fixture'];
+    const first = codePush.reportStatus(2, ...args);
+    await codePush.reportStatus(2, ...args);
+    assert.deepEqual(events, ['failed']);
+    reply(new Error('offline'));
+    await first;
+    assert.deepEqual(events, ['failed','queued']);
+    const retry = codePush.reportStatus(2, ...args);
+    reply(null);
+    await retry;
+    await codePush.reportStatus(1, ...args);
+    assert.deepEqual(events, ['failed','queued','failed','ack','ack']);
+});
 
 test('a pending deferred install survives a second sync', async () => {
     const { codePush } = loadSync({}, true);
@@ -68,6 +96,21 @@ test('sync isolates a throwing status callback and rejects overlapping sync call
     assert.equal(await codePush.sync(), SyncStatus.UP_TO_DATE);
     assert.deepEqual(statuses, [SyncStatus.CHECKING_FOR_UPDATE, SyncStatus.UP_TO_DATE]);
     assert.deepEqual(log, [error, error]);
+});
+
+test('a rejected installation reports ERROR and the next sync can install', async () => {
+    const { codePush } = loadSync();
+    let attempts = 0;
+    const states = [];
+    const local = { install: async () => {
+        if (++attempts === 1) throw new Error('Signature lookup unavailable');
+        return InstallMode.IMMEDIATE;
+    } };
+    codePush.checkForUpdate = success => success({download: async () => local});
+    const options = {updateDialog: false, onSyncStatusChanged: status => states.push(status)};
+    await assert.rejects(codePush.sync(options), /Signature lookup unavailable/);
+    assert.equal(states.pop(), SyncStatus.ERROR);
+    assert.equal(await codePush.sync(options), SyncStatus.UPDATE_INSTALLED);
 });
 
 test('native ready and dialog failures settle sync and release the lock', async () => {

@@ -1,13 +1,18 @@
 import { InstallOptions } from "./installOptions";
 import { PluginListenerHandle } from "@capacitor/core";
 import { DownloadProgress } from "./package";
+export declare enum ReportStatus {
+    STORE_VERSION = 0,
+    UPDATE_CONFIRMED = 1,
+    UPDATE_ROLLED_BACK = 2
+}
 interface StatusReport {
     status: number;
     label: string;
     appVersion: string;
     deploymentKey: string;
-    lastVersionLabelOrAppVersion: string;
-    lastVersionDeploymentKey: string;
+    lastVersionLabelOrAppVersion?: string;
+    lastVersionDeploymentKey?: string;
 }
 interface PluginCallResponse<T> {
     value: T;
@@ -53,7 +58,9 @@ export interface NativeCodePushPlugin {
     isPendingUpdate(): Promise<PluginCallResponse<boolean>>;
     isFailedUpdate(options: NativeHashOptions): Promise<PluginCallResponse<boolean>>;
     install(options: NativeInstallOptions): Promise<void>;
-    reportFailed(options: NativeStatusReportOptions): Promise<void>;
+    reportFailed(options: NativeStatusReportOptions & {
+        sendNow?: boolean;
+    }): Promise<void>;
     reportSucceeded(options: NativeStatusReportOptions): Promise<void>;
     restartApplication(): Promise<void>;
     preInstall(options: NativeInstallOptions): Promise<void>;
@@ -74,5 +81,6 @@ export interface NativeCodePushPlugin {
         id: string;
     }) => void): Promise<PluginListenerHandle>;
 }
+export declare function supportsNativeDiff(): boolean;
 export declare const CodePush: NativeCodePushPlugin;
 export {};

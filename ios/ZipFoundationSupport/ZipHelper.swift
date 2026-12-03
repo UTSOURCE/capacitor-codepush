@@ -2,6 +2,18 @@ import Foundation
 import ZIPFoundation
 
 @objc public class ZipHelper: NSObject {
+    @objc public static var readyScript: String? {
+        #if SWIFT_PACKAGE
+        let bundle: Bundle? = .module
+        #else
+        let bundle = [Bundle(for: ZipHelper.self), Bundle.main].compactMap {
+            $0.url(forResource: "CodePushBridge", withExtension: "bundle").flatMap(Bundle.init(url:))
+        }.first
+        #endif
+        guard let url = bundle?.url(forResource: "codepush-ready", withExtension: "js") else { return nil }
+        return try? String(contentsOf: url, encoding: .utf8)
+    }
+
     @objc(mergeIn:candidate:baseline:removed:error:)
     public static func merge(in data: URL, candidate: String, baseline: String?, removed: [String]) throws {
         let fm = FileManager.default
@@ -19,6 +31,11 @@ import ZIPFoundation
         func copy(_ from: URL, _ to: URL, baseline: Bool) throws {
             let flags = try from.resourceValues(forKeys: [.isSymbolicLinkKey, .isDirectoryKey, .isRegularFileKey])
             guard flags.isSymbolicLink != true else { throw invalid }
+            var targetIsDirectory: ObjCBool = false
+            let exists = fm.fileExists(atPath: to.path, isDirectory: &targetIsDirectory)
+            if exists && (flags.isDirectory != true || !targetIsDirectory.boolValue) {
+                try fm.removeItem(at: to)
+            }
             if flags.isDirectory == true {
                 try fm.createDirectory(at: to, withIntermediateDirectories: true)
                 for child in try fm.contentsOfDirectory(at: from, includingPropertiesForKeys: nil) {
@@ -27,7 +44,7 @@ import ZIPFoundation
                 }
             } else {
                 guard flags.isRegularFile == true else { throw invalid }
-                if fm.fileExists(atPath: to.path) { try fm.removeItem(at: to) }
+
                 try fm.copyItem(at: from, to: to)
             }
         }
@@ -39,14 +56,15 @@ import ZIPFoundation
         try fm.createDirectory(at: target, withIntermediateDirectories: false)
         let web = target.appendingPathComponent("public")
         try copy(source.appendingPathComponent("public"), web, baseline: true)
-        let delta = data.appendingPathComponent("codepush/download/unzipped/public")
-        if fm.fileExists(atPath: delta.path) { try copy(delta, web, baseline: false) }
+
         for name in removed {
             let file = target.appendingPathComponent(name)
             guard file.resolvingSymlinksInPath().path.hasPrefix(target.resolvingSymlinksInPath().path + "/") else { throw invalid }
             var directory: ObjCBool = false
             if fm.fileExists(atPath: file.path, isDirectory: &directory), !directory.boolValue { try fm.removeItem(at: file) }
         }
+        let delta = data.appendingPathComponent("codepush/download/unzipped/public")
+        if fm.fileExists(atPath: delta.path) { try copy(delta, web, baseline: false) }
     }
 
     @objc(unzipAt:to:overwrite:error:)
